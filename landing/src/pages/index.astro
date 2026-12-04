@@ -15,7 +15,7 @@ interface ResolvedRelease {
   platforms: Record<string, ResolvedAsset>;
 }
 
-// Fallback estático: el crawler (AdSense) siempre ve contenido y descargas.
+// HTML generado en build: el crawler (AdSense) siempre ve contenido y descargas.
 // LiveRelease (client-side) lo hidrata con la versión canary real de GitHub.
 const RELEASES_PAGE = "https://github.com/ModpackStore/ModpackStore-Releases/releases";
 const release: ResolvedRelease = {
@@ -25,8 +25,7 @@ const release: ResolvedRelease = {
   platforms: {
     "windows-x86_64-msi": { browser_download_url: RELEASES_PAGE },
     "linux-x86_64-appimage": { browser_download_url: RELEASES_PAGE },
-    "linux-x86_64-deb": { browser_download_url: RELEASES_PAGE },
-    "linux-x86_64-rpm": { browser_download_url: RELEASES_PAGE },
+    // Solo claves que existen en latest.json; .deb/.rpm no se publican en canary.
     "darwin-aarch64": { browser_download_url: RELEASES_PAGE },
     "darwin-x86_64": { browser_download_url: RELEASES_PAGE },
   },

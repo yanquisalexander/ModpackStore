@@ -11,11 +11,10 @@ interface ResolvedRelease {
 interface Props { release: ResolvedRelease; }
 const { release } = Astro.props;
 
+// Solo formatos publicados en la release canary (ver latest.json).
 const downloadDefinitions = [
-  { key: "windows-x86_64-msi", label: "Windows", short: "Win", icon: "windows" },
-  { key: "linux-x86_64-appimage", label: "Linux (AppImage)", short: "Linux", icon: "linux" },
-  { key: "linux-x86_64-deb", label: "Ubuntu / Debian", short: ".deb", icon: "linux" },
-  { key: "linux-x86_64-rpm", label: "Fedora", short: ".rpm", icon: "linux" },
+  { key: "windows-x86_64-msi", label: "Windows", short: "MSI", icon: "windows" },
+  { key: "linux-x86_64-appimage", label: "Linux (AppImage)", short: "AppImage", icon: "linux" },
   { key: "darwin-aarch64", label: "macOS (Apple Silicon)", short: "Silicon", icon: "macos" },
   { key: "darwin-x86_64", label: "macOS (Intel)", short: "Intel", icon: "macos" },
 ];
@@ -87,7 +86,7 @@ const publishedDate = new Intl.DateTimeFormat("es-ES", { dateStyle: "medium", ti
       )}
     </div>
 
-    <p class="relative mt-6 text-[11px] text-white/50">Windows 10/11 · macOS · Ubuntu · Debian · Fedora — Detección automática de tu sistema</p>
+    <p class="relative mt-6 text-[11px] text-white/50">Windows 10/11 · macOS · Linux (AppImage) — Detección automática de tu sistema</p>
   </div>
 </section>
 
@@ -114,8 +113,6 @@ const publishedDate = new Intl.DateTimeFormat("es-ES", { dateStyle: "medium", ti
     const labels: Record<string, string> = {
       "windows-x86_64-msi": "Windows",
       "linux-x86_64-appimage": "Linux (AppImage)",
-      "linux-x86_64-deb": "Ubuntu / Debian",
-      "linux-x86_64-rpm": "Fedora",
       "darwin-aarch64": "macOS (Apple Silicon)",
       "darwin-x86_64": "macOS (Intel)",
     };

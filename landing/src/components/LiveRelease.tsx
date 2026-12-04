@@ -15,8 +15,6 @@ type Manifest = {
 const PLATFORM_LABELS: Record<string, string> = {
   "windows-x86_64-msi": "Windows",
   "linux-x86_64-appimage": "Linux (AppImage)",
-  "linux-x86_64-deb": "Ubuntu / Debian",
-  "linux-x86_64-rpm": "Fedora",
   "darwin-aarch64": "macOS (Apple Silicon)",
   "darwin-x86_64": "macOS (Intel)",
 };
@@ -44,7 +42,7 @@ async function resolveManifest(): Promise<Manifest | null> {
   if (!res.ok) return null;
   const manifest = (await res.json()) as Manifest;
 
-  // Resolver assets api.github.com -> browser_download_url (igual que SSR anterior)
+  // Resolver assets api.github.com -> browser_download_url (los del HTML generado en build)
   await Promise.all(
     Object.entries(manifest.platforms ?? {}).map(async ([key, asset]) => {
       if (!asset.browser_download_url && asset.url?.includes("api.github.com")) {
@@ -70,7 +68,7 @@ async function resolveManifest(): Promise<Manifest | null> {
 }
 
 function applyToDom(m: Manifest) {
-  // Actualiza los nodos ya renderizados en SSR (fallback) sin re-render.
+  // Actualiza los nodos del HTML estático generado en build (fallback) sin re-render.
   const versionEls = document.querySelectorAll("[data-live-version]");
   versionEls.forEach((el) => { el.textContent = m.version; });
 
