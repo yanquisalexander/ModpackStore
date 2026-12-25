@@ -44,6 +44,62 @@ export function resetR2Client(): void {
     _s3Fingerprint = null;
 }
 
+/**
+ * Colector compatible con Deno + FetchHttpHandler:
+ * `@aws-sdk/client-s3` usa por defecto el `streamCollector` de Node
+ * (espera `stream.pipe()`), que falla con `TypeError: stream.pipe is not a function`
+ * sobre respuestas `ReadableStream` de `fetch()` (ej. HeadObject / DeleteObject).
+ */
+async function webStreamCollector(stream: unknown): Promise<Uint8Array> {
+    if (!stream) return new Uint8Array(0);
+    if (stream instanceof Uint8Array) return stream;
+    if (stream instanceof ReadableStream) {
+        const reader = stream.getReader();
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value) {
+                    const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+                    chunks.push(bytes);
+                    total += bytes.byteLength;
+                }
+            }
+        } finally {
+            reader.releaseLock();
+        }
+        const out = new Uint8Array(total);
+        let offset = 0;
+        for (const ch of chunks) {
+            out.set(ch, offset);
+            offset += ch.byteLength;
+        }
+        return out;
+    }
+    if (typeof (stream as { arrayBuffer?: () => Promise<ArrayBuffer> }).arrayBuffer === "function") {
+        return new Uint8Array(await (stream as Blob).arrayBuffer());
+    }
+    if (Symbol.asyncIterator in (stream as object)) {
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        for await (const chunk of stream as AsyncIterable<Uint8Array | ArrayBuffer>) {
+            const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+            chunks.push(bytes);
+            total += bytes.byteLength;
+        }
+        const out = new Uint8Array(total);
+        let offset = 0;
+        for (const ch of chunks) {
+            out.set(ch, offset);
+            offset += ch.byteLength;
+        }
+        return out;
+    }
+    return new Uint8Array(0);
+}
+
 async function getS3Client() {
     const { accountId, bucket } = getEnv();
     const accessKeyId = getRuntimeEnv("R2_ACCESS_KEY_ID") ?? "";
@@ -65,6 +121,7 @@ async function getS3Client() {
                 secretAccessKey,
             },
             requestHandler: new SmithyFetchHttpHandler({}),
+            streamCollector: webStreamCollector,
             requestChecksumCalculation: "WHEN_REQUIRED",
             responseChecksumValidation: "WHEN_REQUIRED",
         });

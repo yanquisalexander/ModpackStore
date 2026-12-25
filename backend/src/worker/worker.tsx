@@ -635,7 +635,7 @@ async function executeTargetedStressRun(runId: string, preset: string, config: S
             recommendations: output.recommendations,
             ...(output.error ? { error: output.error } : {}),
         });
-        log(`[STRESS:${runId}] Finished: status=${output.status} verdict=${output.verdict} duration=${output.metrics.durationMs}ms`);
+        log(`[STRESS:${runId}] Finished: status=${output.status} verdict=${output.verdict} duration=${output.metrics.durationMs}ms${output.error ? ` error=${output.error}` : ""}`);
     } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         log(`[STRESS:${runId}:ERROR] ${msg}`);
