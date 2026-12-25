@@ -433,7 +433,7 @@ export function getDiskFreeBytes(dir: string): number | null {
 /** Limpia archivos temporales huérfanos de jobs muertos (prefijos conocidos). */
 export async function cleanupOrphanTempFiles(tmpDir?: string): Promise<number> {
     const dir = tmpDir ?? getWorkerTempDir();
-    const prefixes = ["mod_", "ovr_", "entry_", "cf-import_", "modpack_", "backup_"];
+    const prefixes = ["mod_", "ovr_", "entry_", "cf-import_", "modpack_", "backup_", "stress_"];
     // Solo borra archivos antiguos (>30min) para no pisar jobs activos.
     const cutoff = Date.now() - 30 * 60 * 1000;
     let removed = 0;

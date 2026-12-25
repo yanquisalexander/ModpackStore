@@ -1,6 +1,7 @@
 import { Hono } from "@hono/hono";
 import type { Context } from "@hono/hono";
 import { workerRegistryService } from "@/services/worker-registry.service.ts";
+import { workerStressService } from "@/services/worker-stress.service.ts";
 import { type workersTable } from "@/db/schema.ts";
 
 const app = new Hono();
@@ -87,7 +88,32 @@ app.post("/heartbeat", async (c: Context) => {
         ipAddress: getClientIp(c),
     });
 
-    return c.json({ success: true, data: directive });
+    const stressDirective = await workerStressService.getWorkerStressDirective(auth.id);
+
+    return c.json({
+        success: true,
+        data: {
+            ...directive,
+            ...stressDirective,
+        },
+    });
+});
+
+/**
+ * POST /stress-tests/:runId/report
+ * Reporta progreso, métricas finales o aborto de seguridad de una prueba de estrés.
+ */
+app.post("/stress-tests/:runId/report", async (c: Context) => {
+    const auth = await requireWorkerAuth(c);
+    if (auth instanceof Response) return auth;
+
+    const runId = c.req.param("runId")!;
+    const body = await c.req.json().catch(() => ({}));
+    const updated = await workerStressService.reportTargetedRunProgress(auth.id, runId, body);
+    if (!updated) {
+        return c.json({ error: "Stress run not found for this worker" }, 404);
+    }
+    return c.json({ success: true, data: { cancelRequested: updated.cancelRequested } });
 });
 
 /**

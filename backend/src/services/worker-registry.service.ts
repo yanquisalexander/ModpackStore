@@ -130,7 +130,10 @@ export function buildScopedCredentialsFromEnv(
     if (redisUrl) creds.redisUrl = redisUrl;
 
     const needsDb = queues.some((q) =>
-        q === "process-modpack-files" || q === "curseforge-import" || q === "backup-operations"
+        q === "process-modpack-files" ||
+        q === "curseforge-import" ||
+        q === "backup-operations" ||
+        q === "worker-stress-test"
     );
     if (needsDb) {
         const databaseUrl = env("WORKER_DATABASE_URL") || env("DATABASE_URL");
@@ -138,7 +141,10 @@ export function buildScopedCredentialsFromEnv(
     }
 
     const needsR2 = queues.some((q) =>
-        q === "process-modpack-files" || q === "curseforge-import" || q === "backup-operations"
+        q === "process-modpack-files" ||
+        q === "curseforge-import" ||
+        q === "backup-operations" ||
+        q === "worker-stress-test"
     );
     if (needsR2) {
         const accountId = env("R2_ACCOUNT_ID");

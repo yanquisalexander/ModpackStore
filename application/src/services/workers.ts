@@ -4,7 +4,81 @@ import { API_ENDPOINT } from "@/consts";
 export type WorkerQueueName =
     | "process-modpack-files"
     | "curseforge-import"
-    | "backup-operations";
+    | "backup-operations"
+    | "worker-stress-test";
+
+export type StressPresetName = "smoke" | "survival" | "r2_multipart" | "fleet_burst" | "custom";
+export type StressScenarioName = "cpu_hash" | "disk_io" | "memory_pressure" | "zip_microbatch" | "r2_multipart";
+export type StressRunStatus =
+    | "pending"
+    | "running"
+    | "completed"
+    | "warning"
+    | "failed"
+    | "aborted_safety"
+    | "cancelled";
+
+export interface StressTestConfig {
+    scenarios: StressScenarioName[];
+    durationSec: number;
+    targetMemMB: number;
+    diskFileMB: number;
+    zipEntries: number;
+    r2FileMB: number;
+    jobCount: number;
+    abortOnPressure: boolean;
+}
+
+export interface StressPresetMeta {
+    id: StressPresetName;
+    label: string;
+    description: string;
+    config: StressTestConfig;
+}
+
+export interface StressRunResults {
+    profileName?: string;
+    containerTotalBytes?: number;
+    durationMs?: number;
+    peakRssBytes?: number;
+    peakHeapUsedBytes?: number;
+    minSysFreeBytes?: number;
+    minDiskFreeBytes?: number | null;
+    memoryPressuredEvents?: number;
+    gcTriggers?: number;
+    safetyAbortReason?: string | null;
+    scenarios?: Record<string, Record<string, unknown>>;
+    fleet?: {
+        totalJobs: number;
+        completedJobs: number;
+        failedJobs: number;
+        abortedJobs: number;
+        latenciesMs: number[];
+        p50LatencyMs?: number;
+        p95LatencyMs?: number;
+        throughputJobsPerMin?: number;
+        workers?: Record<string, { completed: number; failed: number; peakRssBytes: number; avgDurationMs: number }>;
+    };
+}
+
+export interface StressRunRecord {
+    id: string;
+    mode: "targeted" | "fleet";
+    targetWorkerId: string | null;
+    preset: StressPresetName;
+    status: StressRunStatus;
+    config: StressTestConfig;
+    progress: number;
+    currentStep: string | null;
+    cancelRequested: boolean;
+    results: StressRunResults | null;
+    verdict: "pass" | "warning" | "fail" | null;
+    recommendations: string[] | null;
+    error: string | null;
+    startedAt: string | null;
+    completedAt: string | null;
+    createdAt: string;
+}
 
 export type WorkerStatus =
     | "online"
@@ -228,5 +302,43 @@ export class AdminWorkersService {
             { method: "DELETE" },
         );
         return res.data;
+    }
+
+    static async listStressTests(): Promise<{ runs: StressRunRecord[]; presets: StressPresetMeta[] }> {
+        const res = await fetchJson<ApiResponse<{ runs: StressRunRecord[]; presets: StressPresetMeta[] }>>(
+            `${this.baseUrl}/stress-tests`,
+        );
+        return res.data;
+    }
+
+    static async createStressTest(payload: {
+        mode: "targeted" | "fleet";
+        targetWorkerId?: string | null;
+        preset: StressPresetName;
+        config?: Partial<StressTestConfig>;
+    }): Promise<StressRunRecord> {
+        const res = await fetchJson<ApiResponse<StressRunRecord>>(
+            `${this.baseUrl}/stress-tests`,
+            {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+            },
+        );
+        return res.data;
+    }
+
+    static async cancelStressTest(runId: string): Promise<StressRunRecord> {
+        const res = await fetchJson<ApiResponse<StressRunRecord>>(
+            `${this.baseUrl}/stress-tests/${runId}/cancel`,
+            { method: "POST" },
+        );
+        return res.data;
+    }
+
+    static async deleteStressTest(runId: string): Promise<void> {
+        await fetchJson<ApiResponse<unknown>>(`${this.baseUrl}/stress-tests/${runId}`, {
+            method: "DELETE",
+        });
     }
 }

@@ -44,6 +44,21 @@ if (Deno.args.includes("--check")) {
     Deno.exit(0);
 }
 
+if (Deno.args.includes("--stress-test")) {
+    const { runStressTest, STRESS_PRESETS } = await import("@/worker/stress-runner.ts");
+    const presetArg = getArgValue("--preset") || "smoke";
+    const preset = (presetArg in STRESS_PRESETS ? presetArg : "smoke") as keyof typeof STRESS_PRESETS;
+    const config = STRESS_PRESETS[preset].config;
+    console.log(`[STRESS] Running local preset="${preset}" scenarios=[${config.scenarios.join(", ")}]`);
+    const output = await runStressTest({
+        runId: `cli-${Date.now()}`,
+        config,
+        onProgress: (pct, step) => console.log(`[STRESS] ${pct}% — ${step}`),
+    });
+    console.log(JSON.stringify(output, null, 2));
+    Deno.exit(output.verdict === "fail" ? 1 : 0);
+}
+
 const configPath = getArgValue("--config");
 const { startWorkerRuntime } = await import("./worker.tsx");
 await startWorkerRuntime({ configPath });

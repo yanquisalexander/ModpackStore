@@ -17,6 +17,7 @@ import { log } from "@/lib/logger.ts";
 import { setRuntimeConfig, clearRuntimeSecrets } from "@/worker/runtime-config.ts";
 import { detectHostCapabilities, type HostCapabilities, type WorkerProfileName } from "@/lib/auto-tune.ts";
 import type { WorkerQueueName } from "@/worker/queues.ts";
+import type { StressTestConfig } from "@/worker/stress-runner.ts";
 
 export interface ControlPlaneFileConfig {
     controlUrl: string;
@@ -54,6 +55,8 @@ export interface HeartbeatDirective {
     configVersion: number;
     credentialsVersion: number;
     heartbeatIntervalSeconds: number;
+    pendingStressRun?: { runId: string; preset: string; config: StressTestConfig } | null;
+    cancelStressRunId?: string | null;
 }
 
 export interface HeartbeatTelemetry {
@@ -210,9 +213,28 @@ export class WorkerControlClient {
         }
     }
 
+    async reportStressProgress(
+        runId: string,
+        payload: Record<string, unknown>,
+    ): Promise<{ cancelRequested: boolean }> {
+        try {
+            const res = await fetch(`${this.config.controlUrl}/v1/worker-agent/stress-tests/${runId}/report`, {
+                method: "POST",
+                headers: this.headers(),
+                body: JSON.stringify(payload),
+            });
+            if (!res.ok) return { cancelRequested: false };
+            const json = await res.json() as { data?: { cancelRequested?: boolean } };
+            return { cancelRequested: Boolean(json.data?.cancelRequested) };
+        } catch {
+            return { cancelRequested: false };
+        }
+    }
+
     startHeartbeatLoop(handlers: {
         collectTelemetry: () => HeartbeatTelemetry;
         onDirective: (directive: HeartbeatDirective, needsCredentialsRefresh: boolean) => Promise<void>;
+        onStressDirective?: (directive: HeartbeatDirective) => void;
         onRevoked: (reason: string) => Promise<void>;
     }): void {
         let firstBeat = true;
@@ -239,6 +261,10 @@ export class WorkerControlClient {
                 if (needsCredentialsRefresh || configChanged) {
                     this.lastConfigVersion = directive.configVersion;
                     await handlers.onDirective(directive, needsCredentialsRefresh);
+                }
+
+                if (directive.pendingStressRun || directive.cancelStressRunId) {
+                    handlers.onStressDirective?.(directive);
                 }
 
                 const intervalMs = Math.max(10, directive.heartbeatIntervalSeconds || 30) * 1000;

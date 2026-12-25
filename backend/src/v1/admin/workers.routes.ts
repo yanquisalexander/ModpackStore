@@ -7,6 +7,8 @@ import {
     ALLOWED_PROFILE_OVERRIDES,
     type ProfileOverride,
 } from "@/services/worker-registry.service.ts";
+import { workerStressService } from "@/services/worker-stress.service.ts";
+import type { StressPresetName } from "@/worker/stress-runner.ts";
 import { WorkerDesiredState } from "@/db/schema.ts";
 import { WORKER_QUEUE_NAMES } from "@/worker/queues.ts";
 
@@ -123,6 +125,78 @@ app.delete("/enrollment-tokens/:id", async (c: Context) => {
         return c.json({ success: false, error: "Enrollment token not found" }, 404);
     }
     return c.json({ success: true, data: revoked });
+});
+
+/**
+ * GET /stress-tests
+ * Lista ejecuciones de pruebas de estrés y presets disponibles.
+ */
+app.get("/stress-tests", async (c: Context) => {
+    const runs = await workerStressService.listRuns(40);
+    return c.json({
+        success: true,
+        data: {
+            runs,
+            presets: workerStressService.listPresets(),
+        },
+    });
+});
+
+/**
+ * POST /stress-tests
+ * Crea y dispara una prueba de estrés (targeted a un worker o ráfaga fleet).
+ */
+app.post("/stress-tests", async (c: Context) => {
+    const body = await c.req.json().catch(() => ({}));
+    const userId = (c as any).get("userId") as string;
+
+    try {
+        const run = await workerStressService.createStressRun(
+            {
+                mode: body.mode === "fleet" ? "fleet" : "targeted",
+                targetWorkerId: typeof body.targetWorkerId === "string" ? body.targetWorkerId : null,
+                preset: (typeof body.preset === "string" ? body.preset : "smoke") as StressPresetName,
+                config: body.config && typeof body.config === "object" ? body.config : undefined,
+            },
+            userId,
+        );
+        return c.json({ success: true, data: run }, 201);
+    } catch (err) {
+        return c.json({ success: false, error: err instanceof Error ? err.message : String(err) }, 400);
+    }
+});
+
+/**
+ * GET /stress-tests/:runId
+ */
+app.get("/stress-tests/:runId", async (c: Context) => {
+    const run = await workerStressService.getRun(c.req.param("runId")!);
+    if (!run) {
+        return c.json({ success: false, error: "Stress test run not found" }, 404);
+    }
+    return c.json({ success: true, data: run });
+});
+
+/**
+ * POST /stress-tests/:runId/cancel
+ */
+app.post("/stress-tests/:runId/cancel", async (c: Context) => {
+    const updated = await workerStressService.cancelRun(c.req.param("runId")!);
+    if (!updated) {
+        return c.json({ success: false, error: "Stress test run not found" }, 404);
+    }
+    return c.json({ success: true, data: updated });
+});
+
+/**
+ * DELETE /stress-tests/:runId
+ */
+app.delete("/stress-tests/:runId", async (c: Context) => {
+    const ok = await workerStressService.deleteRun(c.req.param("runId")!);
+    if (!ok) {
+        return c.json({ success: false, error: "Stress test run not found" }, 404);
+    }
+    return c.json({ success: true });
 });
 
 /**

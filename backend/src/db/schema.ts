@@ -136,6 +136,16 @@ export enum WorkerDesiredState {
     REVOKED = "revoked",
 }
 
+export enum WorkerStressStatus {
+    PENDING = "pending",
+    RUNNING = "running",
+    COMPLETED = "completed",
+    WARNING = "warning",
+    FAILED = "failed",
+    ABORTED_SAFETY = "aborted_safety",
+    CANCELLED = "cancelled",
+}
+
 export function enumToPgEnum<T extends Record<string, string>>(
     myEnum: T,
 ): [T[keyof T], ...T[keyof T][]] {
@@ -156,6 +166,7 @@ export const backupJobTypeEnum = pgEnum('backup_job_type', enumToPgEnum(BackupJo
 export const backupJobStatusEnum = pgEnum('backup_job_status', enumToPgEnum(BackupJobStatus));
 export const workerStatusEnum = pgEnum('worker_status', enumToPgEnum(WorkerStatus));
 export const workerDesiredStateEnum = pgEnum('worker_desired_state', enumToPgEnum(WorkerDesiredState));
+export const workerStressStatusEnum = pgEnum('worker_stress_status', enumToPgEnum(WorkerStressStatus));
 export const skinModelEnum = pgEnum('skin_model', enumToPgEnum(SkinModel));
 
 export const users = pgTable("users", {
@@ -915,4 +926,66 @@ export const workerEventsTable = pgTable("worker_events", {
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, (table) => ({
     idxWorkerEventsWorkerCreated: index("idx_worker_events_worker_created").on(table.workerId, table.createdAt),
+}));
+
+/* Worker Stress Tests & Benchmarks */
+
+export interface WorkerStressConfig {
+    scenarios: string[];
+    durationSec: number;
+    targetMemMB: number;
+    diskFileMB: number;
+    zipEntries: number;
+    r2FileMB: number;
+    jobCount: number;
+    abortOnPressure: boolean;
+}
+
+export interface WorkerStressResults {
+    profileName?: string;
+    containerTotalBytes?: number;
+    durationMs?: number;
+    peakRssBytes?: number;
+    peakHeapUsedBytes?: number;
+    minSysFreeBytes?: number;
+    minDiskFreeBytes?: number | null;
+    memoryPressuredEvents?: number;
+    gcTriggers?: number;
+    safetyAbortReason?: string | null;
+    scenarios?: Record<string, Record<string, unknown>>;
+    fleet?: {
+        totalJobs: number;
+        completedJobs: number;
+        failedJobs: number;
+        abortedJobs: number;
+        latenciesMs: number[];
+        p50LatencyMs?: number;
+        p95LatencyMs?: number;
+        throughputJobsPerMin?: number;
+        workers?: Record<string, { completed: number; failed: number; peakRssBytes: number; avgDurationMs: number }>;
+    };
+}
+
+export const workerStressRunsTable = pgTable("worker_stress_runs", {
+    id: uuid("id").primaryKey().notNull().defaultRandom(),
+    mode: varchar("mode", { length: 16 }).notNull().default("targeted"), // targeted | fleet
+    targetWorkerId: uuid("target_worker_id").references(() => workersTable.id, { onDelete: "set null" }),
+    preset: varchar("preset", { length: 32 }).notNull().default("smoke"),
+    status: workerStressStatusEnum("status").notNull().default(WorkerStressStatus.PENDING),
+    config: jsonb("config").notNull().$type<WorkerStressConfig>(),
+    progress: integer("progress").notNull().default(0),
+    currentStep: varchar("current_step", { length: 64 }),
+    cancelRequested: boolean("cancel_requested").notNull().default(false),
+    results: jsonb("results").$type<WorkerStressResults>(),
+    verdict: varchar("verdict", { length: 16 }), // pass | warning | fail
+    recommendations: jsonb("recommendations").$type<string[]>().default(sql`'[]'::jsonb`),
+    error: text("error"),
+    createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+    startedAt: timestamp("started_at", { withTimezone: true }),
+    completedAt: timestamp("completed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => ({
+    idxStressStatusCreated: index("idx_worker_stress_status_created").on(table.status, table.createdAt),
+    idxStressWorkerCreated: index("idx_worker_stress_worker_created").on(table.targetWorkerId, table.createdAt),
 }));

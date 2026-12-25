@@ -183,6 +183,13 @@
       "when": 1791325450294,
       "tag": "0025_worker-enrollment",
       "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1791411850294,
+      "tag": "0026_worker-stress-tests",
+      "breakpoints": true
     }
   ]
 }

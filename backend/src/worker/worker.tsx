@@ -37,6 +37,7 @@ import {
     WorkerControlClient,
     type HeartbeatDirective,
 } from "@/worker/control-client.ts";
+import { runStressTest, type StressTestConfig } from "@/worker/stress-runner.ts";
 import { clearRuntimeSecrets, getRuntimeConfig } from "@/worker/runtime-config.ts";
 
 /**
@@ -108,6 +109,8 @@ let workerId = "local";
 let cleanupTimer: ReturnType<typeof setInterval> | null = null;
 let isShuttingDown = false;
 let redisErrorBound = false;
+let activeStressRunId: string | null = null;
+let activeStressAbort: AbortController | null = null;
 
 const activeWorkers = new Map<WorkerQueueName, Worker>();
 const heavyMutex = new HeavyJobMutex(getWorkerProfile().maxHeavyJobsParallel);
@@ -569,6 +572,94 @@ async function handleDirective(directive: HeartbeatDirective, needsCredentialsRe
     await applyDesiredState(directive.desiredState);
 }
 
+async function executeTargetedStressRun(runId: string, preset: string, config: StressTestConfig): Promise<void> {
+    if (activeStressRunId) return;
+    activeStressRunId = runId;
+    activeStressAbort = new AbortController();
+    const signal = activeStressAbort.signal;
+
+    const release = await heavyMutex.acquire();
+    const pausedSiblings: Worker[] = [];
+    if (desiredState === "active") {
+        for (const [, w] of activeWorkers) {
+            if (!w.isPaused()) {
+                try {
+                    await w.pause();
+                    pausedSiblings.push(w);
+                } catch {
+                    // best effort
+                }
+            }
+        }
+    }
+
+    const prevStatus = workerStatus;
+    workerStatus = "busy";
+    activeJobId = `stress:${runId.slice(0, 8)}`;
+    activeQueueName = "worker-stress-test";
+    log(`[STRESS:${runId}] Starting targeted benchmark (preset=${preset})...`);
+
+    try {
+        await controlClient?.reportStressProgress(runId, {
+            status: "running",
+            progress: 1,
+            currentStep: "starting",
+        });
+
+        let lastReportAt = 0;
+        const output = await runStressTest({
+            runId,
+            config,
+            signal,
+            onProgress: async (progress, step, partial) => {
+                if (Date.now() - lastReportAt < 1200 && progress < 100) return;
+                lastReportAt = Date.now();
+                const res = await controlClient?.reportStressProgress(runId, {
+                    status: "running",
+                    progress,
+                    currentStep: step,
+                    results: partial,
+                });
+                if (res?.cancelRequested) {
+                    activeStressAbort?.abort();
+                }
+            },
+        });
+
+        await controlClient?.reportStressProgress(runId, {
+            status: output.status,
+            progress: 100,
+            currentStep: "done",
+            results: output.metrics,
+            verdict: output.verdict,
+            recommendations: output.recommendations,
+            ...(output.error ? { error: output.error } : {}),
+        });
+        log(`[STRESS:${runId}] Finished: status=${output.status} verdict=${output.verdict} duration=${output.metrics.durationMs}ms`);
+    } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log(`[STRESS:${runId}:ERROR] ${msg}`);
+        await controlClient?.reportStressProgress(runId, {
+            status: "failed",
+            currentStep: "error",
+            verdict: "fail",
+            error: msg,
+        });
+    } finally {
+        activeJobId = null;
+        activeQueueName = null;
+        workerStatus = desiredState === "paused" ? "paused" : (desiredState === "draining" ? "draining" : prevStatus === "busy" ? "idle" : prevStatus);
+        if (desiredState === "active") {
+            for (const sib of pausedSiblings) {
+                try { sib.resume(); } catch { /* ignore */ }
+            }
+        }
+        activeStressRunId = null;
+        activeStressAbort = null;
+        release();
+    }
+}
+
 export async function gracefulShutdown(signal: string): Promise<void> {
     if (isShuttingDown) return;
     isShuttingDown = true;
@@ -655,6 +746,19 @@ export async function startWorkerRuntime(options?: { configPath?: string }): Pro
                 };
             },
             onDirective: handleDirective,
+            onStressDirective: (directive) => {
+                if (directive.cancelStressRunId && directive.cancelStressRunId === activeStressRunId) {
+                    log(`[STRESS:${activeStressRunId}] Cancellation requested from Admin UI.`);
+                    activeStressAbort?.abort();
+                }
+                if (directive.pendingStressRun && !activeStressRunId) {
+                    void executeTargetedStressRun(
+                        directive.pendingStressRun.runId,
+                        directive.pendingStressRun.preset,
+                        directive.pendingStressRun.config,
+                    );
+                }
+            },
             onRevoked: async (reason) => {
                 log(`[CONTROL] ${reason}. Draining and exiting...`);
                 await gracefulShutdown("REVOKED");

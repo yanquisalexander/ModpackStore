@@ -179,11 +179,10 @@ export async function getObjectMeta(key: string): Promise<{ size: number; conten
     }
 }
 
-export async function cleanupOldTempZips(maxAgeMs: number = 24 * 60 * 60 * 1000): Promise<number> {
+export async function cleanupTempPrefix(prefix: string, maxAgeMs: number): Promise<number> {
     const { bucket } = getEnv();
     const { ListObjectsV2Command, DeleteObjectCommand } = await import("@aws-sdk/client-s3");
     const client = await getS3Client();
-    const prefix = "temp-zips/";
     const cutoff = new Date(Date.now() - maxAgeMs);
     let deleted = 0;
     let continuationToken: string | undefined;
@@ -212,6 +211,12 @@ export async function cleanupOldTempZips(maxAgeMs: number = 24 * 60 * 60 * 1000)
     } while (continuationToken);
 
     return deleted;
+}
+
+export async function cleanupOldTempZips(maxAgeMs: number = 24 * 60 * 60 * 1000): Promise<number> {
+    const zips = await cleanupTempPrefix("temp-zips/", maxAgeMs);
+    const stress = await cleanupTempPrefix("temp-stress/", Math.min(maxAgeMs, 60 * 60 * 1000));
+    return zips + stress;
 }
 
 export async function downloadObjectToFile(key: string, destinationPath: string): Promise<void> {

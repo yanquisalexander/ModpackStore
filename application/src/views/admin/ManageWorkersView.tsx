@@ -66,8 +66,10 @@ import {
     LucideLoader,
     LucideClock,
     LucideTerminal,
+    LucideFlaskConical,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { WorkerStressTestsPanel } from '@/components/admin/WorkerStressTestsPanel';
 import {
     AdminWorkersService,
     type WorkerRecord,
@@ -84,6 +86,7 @@ const QUEUE_META: Record<WorkerQueueName, { label: string; short: string; sensit
     'process-modpack-files': { label: 'Procesamiento de archivos', short: 'files' },
     'curseforge-import': { label: 'Importación CurseForge', short: 'curseforge' },
     'backup-operations': { label: 'Backups y restauración', short: 'backup', sensitive: true },
+    'worker-stress-test': { label: 'Pruebas de estrés (aislada)', short: 'stress' },
 };
 
 const STATUS_STYLE: Record<WorkerStatus, { label: string; className: string }> = {
@@ -131,6 +134,9 @@ export const ManageWorkersView: React.FC = () => {
     const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
     // Confirmations & detail
+    const [activeTab, setActiveTab] = useState<'fleet' | 'tokens' | 'stress'>('fleet');
+    const [stressLaunchWorkerId, setStressLaunchWorkerId] = useState<string | null>(null);
+    const [stressLaunchOpen, setStressLaunchOpen] = useState(false);
     const [pendingBackupToggle, setPendingBackupToggle] = useState<{ worker: WorkerRecord; nextQueues: WorkerQueueName[] } | null>(null);
     const [revokeTarget, setRevokeTarget] = useState<WorkerRecord | null>(null);
     const [deleteTarget, setDeleteTarget] = useState<WorkerRecord | null>(null);
@@ -257,6 +263,17 @@ export const ManageWorkersView: React.FC = () => {
                         Actualizar
                     </Button>
                     <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                            setActiveTab('stress');
+                            setStressLaunchOpen(true);
+                        }}
+                    >
+                        <LucideFlaskConical className="h-4 w-4 mr-2" />
+                        Stress Test
+                    </Button>
+                    <Button
                         size="sm"
                         onClick={() => {
                             setCreatedToken(null);
@@ -311,7 +328,7 @@ export const ManageWorkersView: React.FC = () => {
             </div>
 
             {/* Queue Counts Bar */}
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
                 {queues.map((q) => (
                     <Card key={q.queue}>
                         <CardContent className="p-4 space-y-2">
@@ -329,9 +346,10 @@ export const ManageWorkersView: React.FC = () => {
                 ))}
             </div>
 
-            <Tabs defaultValue="fleet">
+            <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as 'fleet' | 'tokens' | 'stress')}>
                 <TabsList>
                     <TabsTrigger value="fleet">Flota ({workers.length})</TabsTrigger>
+                    <TabsTrigger value="stress">Stress Tests</TabsTrigger>
                     <TabsTrigger value="tokens">
                         Tokens de enrollment ({tokens.filter((t) => t.state === 'active').length} activos)
                     </TabsTrigger>
@@ -470,6 +488,14 @@ export const ManageWorkersView: React.FC = () => {
                                                                 {!isRevoked && (
                                                                     <>
                                                                         <DropdownMenuItem
+                                                                            onClick={() => {
+                                                                                setActiveTab('stress');
+                                                                                setStressLaunchWorkerId(w.id);
+                                                                            }}
+                                                                        >
+                                                                            <LucideFlaskConical className="h-4 w-4 mr-2" /> Ejecutar stress test
+                                                                        </DropdownMenuItem>
+                                                                        <DropdownMenuItem
                                                                             onClick={() =>
                                                                                 void AdminWorkersService.updateWorker(w.id, {
                                                                                     desiredState: w.desiredState === 'paused' ? 'active' : 'paused',
@@ -535,6 +561,16 @@ export const ManageWorkersView: React.FC = () => {
                             )}
                         </CardContent>
                     </Card>
+                </TabsContent>
+
+                <TabsContent value="stress" className="mt-4">
+                    <WorkerStressTestsPanel
+                        workers={workers}
+                        launchTargetWorkerId={stressLaunchWorkerId}
+                        onLaunchConsumed={() => setStressLaunchWorkerId(null)}
+                        externalLaunchOpen={stressLaunchOpen}
+                        onExternalLaunchClose={() => setStressLaunchOpen(false)}
+                    />
                 </TabsContent>
 
                 <TabsContent value="tokens" className="mt-4">
