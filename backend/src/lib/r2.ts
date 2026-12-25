@@ -263,37 +263,117 @@ export async function uploadStreamObject(key: string, stream: ReadableStream, co
     await client.send(command);
 }
 
-// Sube un archivo local a R2 respetando el perfil de auto-tune:
-// - Si `forceStreamingUpload` es true o el archivo supera `bufferedUploadMaxBytes`
-//   (2MB survival / 4MB small / 8MB standard), usa PUT prefirmado + file.readable
-//   para no cargar archivos completos en RAM.
-// - Archivos pequeños se suben bufferizados (evita overhead de presign).
+const MULTIPART_PART_BYTES = 5 * 1024 * 1024; // 5 MiB (mínimo S3/R2 por parte no final)
+
+async function readExactChunk(file: Deno.FsFile, buffer: Uint8Array): Promise<number> {
+    let filled = 0;
+    while (filled < buffer.byteLength) {
+        const n = await file.read(buffer.subarray(filled));
+        if (n === null) break;
+        filled += n;
+    }
+    return filled;
+}
+
+/**
+ * Sube un archivo grande a R2 usando Multipart Upload en bloques de 5 MiB.
+ * Cada parte se envía como `Uint8Array` (Content-Length exacto y firma SigV4
+ * válida en Deno). Evita tanto el error 411 Length Required de `fetch` con
+ * `ReadableStream` en R2 como los picos de RAM al bufferizar archivos grandes.
+ */
+async function multipartUploadFromPath(
+    key: string,
+    filePath: string,
+    contentType?: string,
+    partSize = MULTIPART_PART_BYTES,
+): Promise<void> {
+    const { bucket } = getEnv();
+    const {
+        CreateMultipartUploadCommand,
+        UploadPartCommand,
+        CompleteMultipartUploadCommand,
+        AbortMultipartUploadCommand,
+    } = await import("@aws-sdk/client-s3");
+    const client = await getS3Client();
+
+    const created = await client.send(new CreateMultipartUploadCommand({
+        Bucket: bucket,
+        Key: key,
+        ContentType: contentType,
+    }));
+    const uploadId = created.UploadId;
+    if (!uploadId) {
+        throw new Error(`Failed to initiate multipart upload for key: ${key}`);
+    }
+
+    const parts: Array<{ ETag: string; PartNumber: number }> = [];
+    const file = await Deno.open(filePath, { read: true });
+
+    try {
+        const buffer = new Uint8Array(partSize);
+        let partNumber = 1;
+
+        while (true) {
+            const bytesRead = await readExactChunk(file, buffer);
+            if (bytesRead === 0) break;
+
+            // Copiamos o acotamos la vista exacta; no se lee la siguiente parte
+            // hasta que await client.send() termina, así el buffer es seguro.
+            const body = bytesRead === buffer.byteLength ? buffer : buffer.subarray(0, bytesRead);
+            const uploaded = await client.send(new UploadPartCommand({
+                Bucket: bucket,
+                Key: key,
+                UploadId: uploadId,
+                PartNumber: partNumber,
+                Body: body,
+                ContentLength: bytesRead,
+            }));
+
+            if (!uploaded.ETag) {
+                throw new Error(`Missing ETag for multipart upload part ${partNumber} (${key})`);
+            }
+            parts.push({ ETag: uploaded.ETag, PartNumber: partNumber });
+            partNumber++;
+        }
+
+        if (parts.length === 0) {
+            throw new Error(`Cannot complete multipart upload for empty file: ${key}`);
+        }
+
+        await client.send(new CompleteMultipartUploadCommand({
+            Bucket: bucket,
+            Key: key,
+            UploadId: uploadId,
+            MultipartUpload: { Parts: parts },
+        }));
+    } catch (err) {
+        try {
+            await client.send(new AbortMultipartUploadCommand({
+                Bucket: bucket,
+                Key: key,
+                UploadId: uploadId,
+            }));
+        } catch {
+            // best effort para no dejar partes huérfanas en R2
+        }
+        throw err;
+    } finally {
+        try { file.close(); } catch { /* ignore */ }
+    }
+}
+
+// Sube un archivo local a R2 sin usar `ReadableStream` en `fetch()` (Deno lo
+// envía con `Transfer-Encoding: chunked` y R2 responde 411 Length Required):
+// - Archivos <= threshold (5 MiB en survival/small, 8 MiB en standard): PutObject directo.
+// - Archivos mayores: Multipart Upload en chunks de 5 MiB (RAM acotada a ~5 MiB,
+//   Content-Length exacto y firma SigV4 correcta en cada parte).
 export async function uploadFileFromPath(key: string, filePath: string, contentType?: string): Promise<void> {
     const stat = await Deno.stat(filePath);
     const profile = getWorkerProfile();
-    const shouldStream = profile.forceStreamingUpload || stat.size > profile.bufferedUploadMaxBytes;
+    const singlePutMaxBytes = Math.max(MULTIPART_PART_BYTES, profile.bufferedUploadMaxBytes);
 
-    if (shouldStream && stat.size > 0) {
-        const uploadUrl = await generatePresignedUploadUrl(key, 3600, contentType);
-        const file = await Deno.open(filePath, { read: true });
-        try {
-            const headers: Record<string, string> = {
-                "Content-Length": String(stat.size),
-            };
-            if (contentType) headers["Content-Type"] = contentType;
-            const res = await fetch(uploadUrl, {
-                method: "PUT",
-                headers,
-                body: file.readable,
-            });
-            if (!res.ok) {
-                const detail = await res.text().catch(() => "");
-                throw new Error(`Presigned PUT failed: ${res.status} ${res.statusText}${detail ? ` - ${detail.slice(0, 200)}` : ""}`);
-            }
-            await res.arrayBuffer(); // drenar
-        } finally {
-            try { file.close(); } catch { /* el stream ya lo cerró */ }
-        }
+    if (stat.size > singlePutMaxBytes) {
+        await multipartUploadFromPath(key, filePath, contentType);
         return;
     }
 
