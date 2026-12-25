@@ -169,7 +169,7 @@ jobs:
       - name: Build and push worker image
         uses: docker/build-push-action@v6
         with:
-          context: .
+          context: ./backend
           file: backend/Dockerfile
           target: worker
           platforms: linux/amd64,linux/arm64

@@ -129,7 +129,9 @@ interface ApiResponse<T> {
 }
 
 export class AdminWorkersService {
-    private static baseUrl = `${API_ENDPOINT}/admin/workers`;
+    private static get baseUrl() {
+        return `${API_ENDPOINT}/admin/workers`;
+    }
 
     static async listOverview(): Promise<{
         workers: WorkerRecord[];
