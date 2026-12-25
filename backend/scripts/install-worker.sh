@@ -25,7 +25,8 @@
 #   --repo OWNER/REPO       Repositorio GitHub (default: yanquisalexander/ModpackStore)
 #   --name NAME             Nombre del worker (default: hostname)
 #   --tmp-dir PATH          Directorio temporal (default: /var/lib/modpack-worker/tmp)
-#   --swap-size SIZE        Crea swapfile si no existe (ej. 1G)
+#   --swap-size SIZE        Tamaño de swapfile (default: auto 1G si RAM<=1.5GB y swap=0)
+#   --no-swap               Desactiva creación automática de swap
 #   --update                Actualiza binario/tarball/imagen conservando config
 #   --uninstall             Desinstala servicio y archivos (conserva /etc/modpack-worker salvo --purge)
 #   --purge                 Junto con --uninstall borra también /etc y /var/lib
@@ -41,6 +42,7 @@ ENROLL_TOKEN=""
 WORKER_NAME="$(hostname 2>/dev/null || echo modpack-worker)"
 TMP_DIR="/var/lib/modpack-worker/tmp"
 SWAP_SIZE=""
+NO_SWAP=0
 ACTION="install"
 PURGE=0
 NON_INTERACTIVE=0
@@ -70,6 +72,7 @@ while [[ $# -gt 0 ]]; do
         --name) WORKER_NAME="$2"; shift 2 ;;
         --tmp-dir) TMP_DIR="$2"; shift 2 ;;
         --swap-size) SWAP_SIZE="$2"; shift 2 ;;
+        --no-swap) NO_SWAP=1; shift ;;
         --update) ACTION="update"; shift ;;
         --uninstall) ACTION="uninstall"; shift ;;
         --purge) PURGE=1; shift ;;
@@ -232,18 +235,61 @@ install_base_deps() {
 
 install_base_deps
 
-# ── 3. Swap opcional para VPS <= 1GB ──
-if [[ -n "$SWAP_SIZE" ]] && [[ "$SWAP_MB" -eq 0 ]]; then
-    info "Creando swapfile de $SWAP_SIZE..."
-    fallocate -l "$SWAP_SIZE" /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=1024
+# ── 3. Auto-swap seguro para hosts low-RAM (<=1.5GB, 0 swap, >=4GB disco libre) ──
+setup_swap_if_needed() {
+    if [[ "$NO_SWAP" -eq 1 ]] || [[ "$SWAP_MB" -gt 0 ]]; then
+        return
+    fi
+
+    local target_size="$SWAP_SIZE"
+    if [[ -z "$target_size" ]]; then
+        if [[ "$RAM_MB" -le 1536 ]] && [[ "$DISK_FREE_MB" -ge 4096 ]]; then
+            target_size="1G"
+        elif [[ "$RAM_MB" -le 1024 ]]; then
+            warn "RAM baja (${RAM_MB}MB), 0MB swap y disco limitado (${DISK_FREE_MB}MB). Usa --swap-size 1G si quieres crear swap."
+            return
+        else
+            return
+        fi
+    fi
+
+    if [[ -f /swapfile ]]; then
+        info "Activando /swapfile existente..."
+        chmod 600 /swapfile
+        swapon /swapfile 2>/dev/null || { warn "No se pudo activar /swapfile (¿contenedor sin permisos?); continuando sin swap."; return; }
+        ok "Swap existente activado."
+        return
+    fi
+
+    info "Auto-ajustando swap (${target_size}) para evitar OOM en ${RAM_MB}MB RAM..."
+    local count_mb=1024
+    if [[ "$target_size" =~ ^([0-9]+)[Gg]$ ]]; then
+        count_mb=$(( BASH_REMATCH[1] * 1024 ))
+    elif [[ "$target_size" =~ ^([0-9]+)[Mm]$ ]]; then
+        count_mb="${BASH_REMATCH[1]}"
+    fi
+
+    if ! (fallocate -l "$target_size" /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count="$count_mb" status=none); then
+        warn "No se pudo crear /swapfile; continuando sin swap."
+        rm -f /swapfile
+        return
+    fi
     chmod 600 /swapfile
-    mkswap /swapfile >/dev/null
-    swapon /swapfile
+    if ! mkswap /swapfile >/dev/null 2>&1 || ! swapon /swapfile 2>/dev/null; then
+        warn "No se pudo activar swap (normal en contenedores LXC/OpenVZ sin permiso); limpiando /swapfile y continuando."
+        rm -f /swapfile
+        return
+    fi
     grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
-    ok "Swap de $SWAP_SIZE activado."
-elif [[ "$RAM_MB" -le 1024 ]] && [[ "$SWAP_MB" -eq 0 ]]; then
-    warn "Este host tiene <=1GB de RAM y 0MB de swap. Recomendado: vuelve a correr con --swap-size 1G."
-fi
+    if command -v sysctl >/dev/null 2>&1; then
+        sysctl -w vm.swappiness=10 >/dev/null 2>&1 || true
+        grep -q '^vm.swappiness=' /etc/sysctl.conf 2>/dev/null || echo 'vm.swappiness=10' >> /etc/sysctl.conf
+    fi
+    SWAP_MB="$count_mb"
+    ok "Swap de ${target_size} creado y activado (vm.swappiness=10)."
+}
+
+setup_swap_if_needed
 
 # ── 4. Resolución del modo ──
 if [[ "$MODE" == "auto" ]]; then
