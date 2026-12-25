@@ -34,7 +34,7 @@
 set -euo pipefail
 
 REPO="yanquisalexander/ModpackStore"
-VERSION="worker-latest"
+WORKER_RELEASE_TAG="worker-latest"
 MODE="auto"
 CONTROL_URL=""
 ENROLL_TOKEN=""
@@ -65,7 +65,7 @@ while [[ $# -gt 0 ]]; do
         --enroll-token) ENROLL_TOKEN="$2"; shift 2 ;;
         --mode) MODE="$2"; shift 2 ;;
         --docker) MODE="docker"; shift ;;
-        --version) VERSION="$2"; shift 2 ;;
+        --version) WORKER_RELEASE_TAG="$2"; shift 2 ;;
         --repo) REPO="$2"; shift 2 ;;
         --name) WORKER_NAME="$2"; shift 2 ;;
         --tmp-dir) TMP_DIR="$2"; shift 2 ;;
@@ -84,6 +84,10 @@ done
 
 [[ "$(uname -s)" == "Linux" ]] || fail "Este instalador solo soporta Linux."
 [[ "${EUID:-$(id -u)}" -eq 0 ]] || fail "Ejecuta este script como root (sudo)."
+
+if [[ -n "$ENROLL_TOKEN" && ! "$ENROLL_TOKEN" =~ ^mpe_[0-9a-f]{8}_.{16,}$ ]]; then
+    fail "El --enroll-token '${ENROLL_TOKEN:0:16}...' no tiene formato válido (mpe_<8hex>_<secret>). Reemplázalo por un token real generado en Panel de Administración → Workers & Colas."
+fi
 
 if [[ "$ACTION" == "uninstall" ]]; then
     info "Desinstalando modpack-worker..."
@@ -123,10 +127,9 @@ esac
 DISTRO="linux"
 DISTRO_ID="unknown"
 if [[ -f /etc/os-release ]]; then
-    # shellcheck disable=SC1091
-    source /etc/os-release
-    DISTRO="${PRETTY_NAME:-$ID}"
-    DISTRO_ID="${ID:-unknown}"
+    # Leer en subshell para no sobrescribir variables globales (ej. VERSION, HOME, etc.)
+    DISTRO="$( (source /etc/os-release; printf '%s' "${PRETTY_NAME:-${ID:-linux}}") )"
+    DISTRO_ID="$( (source /etc/os-release; printf '%s' "${ID:-unknown}") )"
 fi
 
 LIBC="glibc"
@@ -202,6 +205,15 @@ fi
 
 # ── 2. Dependencias mínimas del sistema ──
 install_base_deps() {
+    local missing=()
+    for cmd in curl tar sha256sum unzip df jq; do
+        command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+    done
+    if [[ "${#missing[@]}" -eq 0 ]]; then
+        ok "Dependencias base ya instaladas."
+        return
+    fi
+    info "Instalando dependencias faltantes: ${missing[*]}..."
     if command -v apt-get >/dev/null 2>&1; then
         apt-get update -qq
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates tar unzip coreutils jq >/dev/null
@@ -214,9 +226,7 @@ install_base_deps() {
     elif command -v pacman >/dev/null 2>&1; then
         pacman -Sy --noconfirm --needed curl ca-certificates tar unzip coreutils jq >/dev/null
     else
-        for cmd in curl tar sha256sum df jq; do
-            command -v "$cmd" >/dev/null 2>&1 || fail "Falta dependencia requerida: $cmd"
-        done
+        fail "Faltan dependencias requeridas: ${missing[*]}"
     fi
 }
 
@@ -246,9 +256,10 @@ if [[ "$MODE" == "auto" ]]; then
 fi
 info "Modo de instalación seleccionado: $MODE"
 
-RELEASE_BASE="https://github.com/${REPO}/releases/download/${VERSION}"
+RELEASE_BASE="https://github.com/${REPO}/releases/download/${WORKER_RELEASE_TAG}"
 IMAGE_OWNER="$(echo "${REPO%%/*}" | tr '[:upper:]' '[:lower:]')"
-DOCKER_IMAGE="ghcr.io/${IMAGE_OWNER}/modpack-worker:${VERSION}"
+DOCKER_IMAGE="ghcr.io/${IMAGE_OWNER}/modpack-worker:${WORKER_RELEASE_TAG}"
+info "Release URL: ${RELEASE_BASE}"
 
 # ── 5. Usuario y directorios ──
 mkdir -p "$CONFIG_DIR" "$STATE_DIR" "$TMP_DIR"
@@ -268,14 +279,16 @@ download_and_verify() {
     local asset="$1"
     local dest="$2"
     local sums_file="$3"
-    curl -fsSL "${RELEASE_BASE}/${asset}" -o "$dest"
+    curl -fsSL "${RELEASE_BASE}/${asset}" -o "$dest" || return 1
     if [[ -s "$sums_file" ]]; then
         local expected
         expected="$(grep " ${asset}\$" "$sums_file" | awk '{print $1}' || true)"
         if [[ -n "$expected" ]]; then
             local actual
             actual="$(sha256sum "$dest" | awk '{print $1}')"
-            [[ "$expected" == "$actual" ]] || fail "SHA-256 mismatch para ${asset}"
+            if [[ "$expected" != "$actual" ]]; then
+                fail "SHA-256 mismatch para ${asset}"
+            fi
             ok "SHA-256 verificado para ${asset}."
         fi
     fi
@@ -292,11 +305,9 @@ fi
 install_binary() {
     local asset="modpack-worker-linux-${ARCH}"
     info "Descargando binario precompilado (${asset})..."
-    if ! download_and_verify "$asset" "${WORKDIR_TMP}/${asset}" "$SUMS_FILE"; then
-        return 1
-    fi
-    mv "${WORKDIR_TMP}/${asset}" "${INSTALL_DIR}/modpack-worker"
-    chmod 755 "${INSTALL_DIR}/modpack-worker"
+    download_and_verify "$asset" "${WORKDIR_TMP}/${asset}" "$SUMS_FILE" || return 1
+    mv "${WORKDIR_TMP}/${asset}" "${INSTALL_DIR}/modpack-worker" || return 1
+    chmod 755 "${INSTALL_DIR}/modpack-worker" || return 1
     if ! "${INSTALL_DIR}/modpack-worker" --check >/dev/null 2>&1; then
         warn "El binario no pasó --check en este sistema."
         return 1
@@ -306,12 +317,13 @@ install_binary() {
 }
 
 install_deno_if_needed() {
-    if command -v deno >/dev/null 2>&1; then
+    if command -v deno >/dev/null 2>&1 && deno --version >/dev/null 2>&1; then
         ok "Deno ya instalado: $(deno --version | head -n 1)"
         return
     fi
     info "Instalando Deno..."
     curl -fsSL https://deno.land/install.sh | DENO_INSTALL=/usr/local sh -s -- -y >/dev/null
+    chmod 755 /usr/local/bin/deno 2>/dev/null || true
     ok "Deno instalado: $(/usr/local/bin/deno --version | head -n 1)"
 }
 
@@ -357,15 +369,24 @@ esac
 if [[ "$ACTION" != "update" ]] || [[ ! -f "$CONFIG_FILE" ]]; then
     if [[ -z "$CONTROL_URL" ]]; then
         [[ "$NON_INTERACTIVE" -eq 0 ]] || fail "--control-url es obligatorio en modo --non-interactive"
-        read -r -p "URL del Control Plane (ej. https://api.tu-dominio.com): " CONTROL_URL
+        if [[ -r /dev/tty ]]; then
+            read -r -p "URL del Control Plane (ej. https://api.tu-dominio.com): " CONTROL_URL < /dev/tty
+        else
+            read -r -p "URL del Control Plane (ej. https://api.tu-dominio.com): " CONTROL_URL
+        fi
         CONTROL_URL="${CONTROL_URL%/}"
     fi
     if [[ -z "$ENROLL_TOKEN" ]]; then
         [[ "$NON_INTERACTIVE" -eq 0 ]] || fail "--enroll-token es obligatorio en modo --non-interactive"
-        read -r -s -p "Enrollment token (mpe_...): " ENROLL_TOKEN
+        if [[ -r /dev/tty ]]; then
+            read -r -s -p "Enrollment token (mpe_...): " ENROLL_TOKEN < /dev/tty
+        else
+            read -r -s -p "Enrollment token (mpe_...): " ENROLL_TOKEN
+        fi
         echo
     fi
     [[ -n "$CONTROL_URL" && -n "$ENROLL_TOKEN" ]] || fail "control-url y enroll-token son obligatorios."
+    [[ "$ENROLL_TOKEN" =~ ^mpe_[0-9a-f]{8}_.{16,}$ ]] || fail "El token '${ENROLL_TOKEN:0:16}...' no tiene formato válido (mpe_<8hex>_<secret>). Genera uno en Panel de Administración → Workers & Colas."
 
     info "Enrolando worker '${WORKER_NAME}' en ${CONTROL_URL}..."
     PAYLOAD="$(jq -n \
