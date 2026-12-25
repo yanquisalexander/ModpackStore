@@ -43,7 +43,7 @@ Deno.test("stress-runner: smoke + zip_microbatch complete cleanly and clean temp
         },
     });
 
-    assert(output.status === "completed" || output.status === "warning", `unexpected status: ${output.status}`);
+    assert(output.status === "completed" || output.status === "warning", `unexpected status: ${output.status} reason=${output.metrics.safetyAbortReason ?? output.error}`);
     assert(Boolean(output.metrics.scenarios["cpu_hash"]), "cpu_hash metrics present");
     assert(output.metrics.scenarios["disk_io"]?.integrityOk === true, "disk_io SHA-1 integrity verified");
     assert(Boolean(output.metrics.scenarios["memory_pressure"]), "memory_pressure metrics present");

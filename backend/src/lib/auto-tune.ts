@@ -385,7 +385,9 @@ export function getMemorySnapshot(): MemorySnapshot {
 export function isMemoryPressured(profile: WorkerProfile, snap?: MemorySnapshot): boolean {
     const s = snap ?? getMemorySnapshot();
     if (s.sysFree > 0 && s.sysFree < profile.degradedFreeBytes) return true;
-    if (s.heapTotal > 0 && s.heapUsed > s.heapTotal * 0.85) return true;
+    const heapCeiling = Math.max(s.heapTotal, profile.heapMB * MB);
+    if (heapCeiling > 0 && s.heapUsed > heapCeiling * 0.85) return true;
+    if (profile.containerTotalBytes > 0 && s.rss > profile.containerTotalBytes * 0.82) return true;
     return false;
 }
 
@@ -393,7 +395,9 @@ export function isMemoryPressured(profile: WorkerProfile, snap?: MemorySnapshot)
 export function isMemoryCritical(profile: WorkerProfile, snap?: MemorySnapshot): boolean {
     const s = snap ?? getMemorySnapshot();
     if (s.sysFree > 0 && s.sysFree < profile.abortFreeBytes) return true;
-    if (s.heapTotal > 0 && s.heapUsed > s.heapTotal * 0.95) return true;
+    const heapCeiling = Math.max(s.heapTotal, profile.heapMB * MB);
+    if (heapCeiling > 0 && s.heapUsed > heapCeiling * 0.95) return true;
+    if (profile.containerTotalBytes > 0 && s.rss > profile.containerTotalBytes * 0.92) return true;
     return false;
 }
 

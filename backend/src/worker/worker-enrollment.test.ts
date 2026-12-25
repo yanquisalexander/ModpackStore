@@ -49,8 +49,11 @@ Deno.test("auto-tune: downgrade and override profiles work cleanly", () => {
     assert(custom.uploadConcurrency === 2, "custom uploadConcurrency override");
     assert(custom.downloadConcurrency === 3, "custom downloadConcurrency override");
 
-    assert(isMemoryPressured(survival, { heapUsed: 90, heapTotal: 100, rss: 100, sysTotal: 512, sysFree: 200 }), "85%+ heap must pressure");
-    assert(isMemoryCritical(survival, { heapUsed: 96, heapTotal: 100, rss: 100, sysTotal: 512, sysFree: 200 }), "95%+ heap must be critical");
+    const MB = 1024 * 1024;
+    const heapCeiling = survival.heapMB * MB;
+    assert(isMemoryPressured(survival, { heapUsed: heapCeiling * 0.9, heapTotal: heapCeiling, rss: 100 * MB, sysTotal: 512 * MB, sysFree: 200 * MB }), "85%+ heap ceiling must pressure");
+    assert(isMemoryCritical(survival, { heapUsed: heapCeiling * 0.96, heapTotal: heapCeiling, rss: 100 * MB, sysTotal: 512 * MB, sysFree: 200 * MB }), "95%+ heap ceiling must be critical");
+    assert(!isMemoryCritical(survival, { heapUsed: 84 * MB, heapTotal: 87 * MB, rss: 110 * MB, sysTotal: 512 * MB, sysFree: 300 * MB }), "small committed V8 heapTotal must NOT false-abort");
     resetAutoTune();
     const _ = getWorkerProfile();
     assert(_.microBatchSize >= 1, "resolved profile has positive microBatchSize");
