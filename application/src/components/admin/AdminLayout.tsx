@@ -18,6 +18,7 @@ import {
     LucideMegaphone,
     LucideLoader,
     LucideDatabase,
+    LucideServer,
 } from 'lucide-react';
 import { useAuthentication } from '@/stores/AuthContext';
 import { ManageUsersView } from '@/views/admin/ManageUsersView';
@@ -30,6 +31,7 @@ import { ManageTermsAndConditionsView } from "@/views/admin/ManageTermsAndCondit
 import { PatreonPlusManagementView } from "@/views/admin/PatreonPlusManagementView";
 import { ManageAdsView } from "@/views/admin/ManageAdsView";
 import { ManageBackupView } from "@/views/admin/ManageBackupView";
+import { ManageWorkersView } from "@/views/admin/ManageWorkersView";
 
 interface AdminLayoutProps {
     children?: React.ReactNode;
@@ -84,6 +86,12 @@ const adminNavItems = [
         label: 'Backup & Restore',
         icon: LucideDatabase,
         description: 'Exportar e importar la base de datos'
+    },
+    {
+        path: '/admin/workers',
+        label: 'Workers & Colas',
+        icon: LucideServer,
+        description: 'Enrollment central, colas y recursos'
     },
     {
         path: '/admin/maintenance',
@@ -234,6 +242,7 @@ export const AdminLayout: React.FC<AdminLayoutProps> = ({ children }) => {
                             <Route path="/ads" element={<ManageAdsView />} />
                             <Route path="/audit" element={<AuditLogsView />} />
                             <Route path="/backup" element={<ManageBackupView />} />
+                            <Route path="/workers" element={<ManageWorkersView />} />
                             <Route path="/maintenance" element={<MaintenanceView />} />
                             <Route path="/settings" element={<ManageTermsAndConditionsView />} />
                             <Route path="*" element={<ManageUsersView />} /> {/* Default to users */}

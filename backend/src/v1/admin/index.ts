@@ -6,6 +6,7 @@ import adminCategoriesRouter from "@/v1/admin/categories.routes.ts";
 import adminAdsRoutes from "@/v1/admin/ads.routes.ts";
 import adminBackupRoutes from "@/v1/admin/backup.routes.ts";
 import adminTosRoutes from "@/v1/admin/tos.routes.ts";
+import adminWorkersRoutes from "@/v1/admin/workers.routes.ts";
 
 const adminRoutes = new Hono();
 
@@ -15,5 +16,6 @@ adminRoutes.route("/categories", adminCategoriesRouter);
 adminRoutes.route("/ads", adminAdsRoutes);
 adminRoutes.route("/backup", adminBackupRoutes);
 adminRoutes.route("/settings", adminTosRoutes);
+adminRoutes.route("/workers", adminWorkersRoutes);
 
 export default adminRoutes;

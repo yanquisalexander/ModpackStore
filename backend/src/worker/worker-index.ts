@@ -1,8 +1,9 @@
-/* 
-    This is the entrypoint for the worker thread. 
-    It is responsible for initializing the worker
+/*
+    This is the entrypoint for the worker mode (both legacy --worker-mode
+    and standalone worker-entry.ts).
 */
 
-export const initWorker = async () => {
-    await import("./worker.tsx");
-}
+export const initWorker = async (options?: { configPath?: string }) => {
+    const { startWorkerRuntime } = await import("./worker.tsx");
+    await startWorkerRuntime(options);
+};

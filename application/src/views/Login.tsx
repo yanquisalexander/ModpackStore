@@ -24,7 +24,7 @@ export const Login = () => {
                     <div className="flex items-center justify-center p-4 bg-gradient-to-r from-gray-700 to-gray-600 text-white rounded-md shadow-md transform border border-white/10 backdrop-blur-md">
                         <span className="mr-3 text-2xl">⚠️</span>
                         <span className="text-sm font-medium">
-                            No estás en el servidor de Discord.
+                            Para continuar, uúnete a nuestro servidor de Discord.
                             <br />
                             <a
                                 href="https://discord.gg/zXHhjExy92"
@@ -39,15 +39,15 @@ export const Login = () => {
                 ), { id: "required-guild", duration: 10000 });
                 return;
             } else {
-                toast.error("Error al iniciar sesión", { id: TOAST_ID });
+                toast.error("No se pudo iniciar sesión. Inténtalo de nuevo.", { id: TOAST_ID });
             }
             return;
         }
 
         const toastMessages: Record<string, string> = {
-            "starting-auth": "Conectando con Discord...",
-            "waiting-callback": "Esperando respuesta...",
-            "processing-callback": "Verificando credenciales...",
+            "starting-auth": "Abriendo Discord...",
+            "waiting-callback": "Esperando respuesta de Discord...",
+            "processing-callback": "Verificando tu acceso...",
         };
 
         if (authStep === "requesting-session") {
@@ -60,7 +60,7 @@ export const Login = () => {
     useEffect(() => {
         setTitleBarState({
             ...titleBarState,
-            title: "Login",
+            title: "Iniciar sesión",
             icon: LucideLockOpen,
             customIconClassName: "bg-gray-900",
             canGoBack: false,
@@ -69,7 +69,7 @@ export const Login = () => {
     }, []);
 
     return (
-        <div className="absolute inset-0 flex items-center justify-center overflow-hidden">
+        <div className="absolute isolate inset-0 flex items-center justify-center overflow-hidden bg-black">
 
             {/* ── Video Background ── */}
             <video
@@ -77,11 +77,12 @@ export const Login = () => {
                 autoPlay
                 loop
                 muted
-                className="absolute inset-0 object-cover w-full h-full -z-20 opacity-80"
+                playsInline
+                className="absolute inset-0 z-0 object-cover w-full h-full opacity-80"
             />
 
             {/* ── Cinematic vignette + color grade ── */}
-            <div className="absolute inset-0 -z-10 pointer-events-none">
+            <div className="absolute inset-0 z-10 pointer-events-none">
                 {/* dark vignette around edges */}
                 <div className="absolute inset-0 bg-[radial-gradient(ellipse_80%_80%_at_50%_50%,transparent_40%,rgba(0,0,0,0.55)_100%)]" />
                 {/* left-side darkening so card is legible */}
@@ -91,10 +92,10 @@ export const Login = () => {
             </div>
 
             {/* ── Page-load fade overlay (original) ── */}
-            <div className="-z-9 w-full h-full absolute inset-0 bg-ms-primary animate-fade-out pointer-events-none" />
+            <div className="z-20 w-full h-full absolute inset-0 bg-ms-primary animate-fade-out pointer-events-none" />
 
             {/* ── Main layout ── */}
-            <div className="z-10 w-full h-full flex items-center">
+            <div className="z-30 w-full h-full flex items-center">
                 <div className="flex items-center justify-center md:justify-start w-full px-8 md:pl-20">
 
                     {/*
@@ -142,7 +143,7 @@ export const Login = () => {
                             text-[42px]
                             text-white mb-3
                         ">
-                            Tu mundo
+                            {"Tu pr\u00f3ximo mundo"}
                             <br />
                             <span className="
                                 bg-gradient-to-b from-[#bcfe47] to-[#05cc2a]
@@ -155,8 +156,7 @@ export const Login = () => {
 
                         {/* ── Body copy ── */}
                         <p className="text-sm font-light text-white/50 leading-relaxed mb-8 max-w-[300px]">
-                            La mejor colección de modpacks, curada y lista.
-                            Entra con Discord y empieza a explorar.
+                            Encuentra modpacks para tu próxima aventura.
                         </p>
 
                         {/*
@@ -199,20 +199,20 @@ export const Login = () => {
 
                             <DiscordIcon className="w-5 h-5 relative z-10 transition-transform duration-300 group-hover:rotate-12" />
                             <span className="relative z-10">
-                                {authStep ? "Conectando..." : "Conectar con Discord"}
+                                {authStep ? "Abriendo Discord..." : "Continuar con Discord"}
                             </span>
                         </button>
 
                         {/* ── Divider ── */}
                         <div className="flex items-center gap-3 w-full mt-6">
                             <div className="flex-1 h-px bg-white/[0.08]" />
-                            <span className="text-[11px] text-white/25 tracking-wide">acceso seguro vía OAuth2</span>
+                            <span className="text-[11px] text-white/25 tracking-wide">Inicia sesión con tu cuenta de Discord</span>
                             <div className="flex-1 h-px bg-white/[0.08]" />
                         </div>
 
                         {/* ── Trust line ── */}
                         <p className="mt-4 text-[11px] text-white/25 text-center w-full">
-                            🔒 Tus datos nunca se comparten con terceros
+                            🔒 {"Tu contrase\u00f1a de Discord no se comparte con Modpack Store"}
                         </p>
                     </article>
                 </div>

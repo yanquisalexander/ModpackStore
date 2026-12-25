@@ -14,6 +14,7 @@ import { log } from "@/lib/logger.ts";
 import { downloadObjectToFile, deleteObject, getTempZipKey, getFileKey, batchUploadFromPaths } from "@/lib/r2.ts";
 import {
     getWorkerProfile,
+    getWorkerTempDir,
     isMemoryPressured,
     isMemoryCritical,
     maybeGc,
@@ -112,6 +113,8 @@ export async function processModpackFiles(job: Job) {
     const jobId = job.id!;
     const profile = getWorkerProfile();
     const INSERT_CHUNK_SIZE = profile.insertChunkSize;
+    const MICRO_BATCH_SIZE = Math.max(1, profile.microBatchSize);
+    const tmpDir = getWorkerTempDir();
     let zipKey = "";
 
     // Registro centralizado de temporales: limpieza garantizada en `finally`.
@@ -149,7 +152,7 @@ export async function processModpackFiles(job: Job) {
         zipKey = getTempZipKey(modpackId, versionId, fileType);
 
         // 1. Crear archivo temporal en disco para descargar el ZIP
-        tempZipPath = trackTemp(await Deno.makeTempFile({ prefix: "modpack_", suffix: ".zip" }));
+        tempZipPath = trackTemp(await Deno.makeTempFile({ dir: tmpDir, prefix: "modpack_", suffix: ".zip" }));
         log(`  ZIP key: ${zipKey}`);
         log(`  Downloading ZIP directly to disk (${tempZipPath})...`);
 
@@ -170,11 +173,12 @@ export async function processModpackFiles(job: Job) {
         const zipStat = await zipFile.stat();
         log(`  Downloaded ${(zipStat.size / 1024 / 1024).toFixed(2)} MB to disk`);
 
-        // Pre-chequeo de disco: el contenido extraído puede triplicar el ZIP.
-        const diskFree = getDiskFreeBytes(Deno.env.get("TMPDIR") || "/tmp");
-        if (diskFree !== null && diskFree < zipStat.size * 3) {
+        // Pre-chequeo de disco: con micro-lotes solo coexisten el ZIP + un puñado de archivos.
+        const diskFree = getDiskFreeBytes(tmpDir);
+        const minNeeded = Math.max(64 * 1024 * 1024, Math.floor(zipStat.size * 1.5));
+        if (diskFree !== null && diskFree < minNeeded) {
             throw new Error(
-                `LOW_DISK: only ${(diskFree / 1024 / 1024).toFixed(0)}MB free, need ~${(zipStat.size * 3 / 1024 / 1024).toFixed(0)}MB. Aborting cleanly.`,
+                `LOW_DISK: only ${(diskFree / 1024 / 1024).toFixed(0)}MB free in ${tmpDir}, need ~${(minNeeded / 1024 / 1024).toFixed(0)}MB. Aborting cleanly.`,
             );
         }
 
@@ -191,19 +195,87 @@ export async function processModpackFiles(job: Job) {
         }
         const stripPrefix = rootDirs.size === 1 && rootDirs.has(fileType) ? `${fileType}/` : "";
 
-        log(`  ${entries.length} entries found, processing...`);
+        log(`  ${entries.length} entries found, processing in micro-batches of ${MICRO_BATCH_SIZE}...`);
 
-        const fileMetas: FileMeta[] = [];
-        const uniqueMetas = new Map<string, FileMeta>();
-        const tempFilesForUpload = new Map<string, string>(); // hash -> tempEntryPath
+        const knownHashes = new Set<string>(); // hashes ya verificados/subidos en este job
+        const pendingFiles = new Map<string, { meta: FileMeta; tempPath: string }>(); // hash -> temp
+        const pendingVersionFiles: FileMeta[] = [];
         const extCounts = new Map<string, number>();
         let skipped = 0;
         let uploaded = 0;
+        let totalFiles = 0;
         let dedupSavingsLocal = 0;
         let crossJobSkipped = 0;
+        let lastHeartbeatAt = Date.now();
 
-        // 3. Procesar archivo por archivo
+        async function flushMicroBatch() {
+            if (pendingFiles.size === 0 && pendingVersionFiles.length === 0) return;
+
+            const batchHashes = Array.from(pendingFiles.keys());
+            const existingHashes = new Set<string>();
+            for (let i = 0; i < batchHashes.length; i += INSERT_CHUNK_SIZE) {
+                const chunkHashes = batchHashes.slice(i, i + INSERT_CHUNK_SIZE);
+                if (chunkHashes.length === 0) continue;
+                const existingFiles = await db.select({ hash: modpackFilesTable.hash })
+                    .from(modpackFilesTable)
+                    .where(inArray(modpackFilesTable.hash, chunkHashes));
+                for (const ef of existingFiles) existingHashes.add(ef.hash);
+            }
+
+            const uploadList: Array<{ key: string; filePath: string; contentType?: string }> = [];
+            for (const [hash, item] of pendingFiles) {
+                if (!existingHashes.has(hash)) {
+                    uploadList.push({
+                        key: getFileKey(hash),
+                        filePath: item.tempPath,
+                        contentType: "application/octet-stream",
+                    });
+                } else {
+                    crossJobSkipped++;
+                }
+            }
+
+            if (uploadList.length > 0) {
+                const result = await batchUploadFromPaths(uploadList, profile.uploadConcurrency);
+                uploaded += result.uploaded;
+                if (result.skipped > 0) {
+                    throw new Error(`${result.skipped} of ${uploadList.length} files failed to upload to R2`);
+                }
+            }
+
+            // Borrar inmediatamente los temporales de este lote antes de extraer el siguiente.
+            for (const item of pendingFiles.values()) {
+                await untrackTemp(item.tempPath);
+            }
+
+            const fileRows = Array.from(pendingFiles.values()).map(({ meta }) => ({
+                hash: meta.hash,
+                size: String(meta.size),
+                mimeType: "application/octet-stream" as string | null,
+            }));
+            for (let i = 0; i < fileRows.length; i += INSERT_CHUNK_SIZE) {
+                await db.insert(modpackFilesTable).values(fileRows.slice(i, i + INSERT_CHUNK_SIZE)).onConflictDoNothing();
+            }
+
+            const versionFileRows = pendingVersionFiles.map((pf) => ({
+                fileHash: pf.hash,
+                modpackVersionId: versionId,
+                path: pf.path,
+                fileType: pf.fileType,
+                side: pf.side,
+            }));
+            for (let i = 0; i < versionFileRows.length; i += INSERT_CHUNK_SIZE) {
+                await db.insert(modpackVersionFilesTable).values(versionFileRows.slice(i, i + INSERT_CHUNK_SIZE)).onConflictDoNothing();
+            }
+
+            for (const hash of batchHashes) knownHashes.add(hash);
+            pendingFiles.clear();
+            pendingVersionFiles.length = 0;
+        }
+
+        // 3. Procesar archivo por archivo en micro-lotes (pico mínimo de disco y RAM)
         let processedCount = 0;
+        const totalEntries = Math.max(1, entries.length);
         for (const entry of entries) {
             if (entry.directory) continue;
             if (entry.filename.startsWith("__MACOSX/")) { skipped++; continue; }
@@ -226,145 +298,67 @@ export async function processModpackFiles(job: Job) {
                 }
             }
 
-            // Creamos un archivo temporal para extraer este mod específico
-            const tempEntryPath = trackTemp(await Deno.makeTempFile({ prefix: "entry_", suffix: ".dat" }));
-            let entryFile = await Deno.open(tempEntryPath, { write: true, read: true, create: true });
+            const tempEntryPath = trackTemp(await Deno.makeTempFile({ dir: tmpDir, prefix: "entry_", suffix: ".dat" }));
+            const entryFile = await Deno.open(tempEntryPath, { write: true, read: true, create: true });
             const entryWriter = new DenoFileWriter(entryFile);
 
             let sha1Hex = "";
+            let contentSize = 0;
 
             try {
-                // Función de Hashing en streaming (0 memoria extra)
                 const hash = createHash("sha1");
                 const originalWrite = entryWriter.writeUint8Array.bind(entryWriter);
                 entryWriter.writeUint8Array = async (array: Uint8Array) => {
-                    hash.update(array); // Hash on the fly
-                    await originalWrite(array); // Guardar en disco on the fly
+                    hash.update(array);
+                    await originalWrite(array);
                 };
 
-                if (processedCount <= 3) log(`  [DEBUG] Calling entry.getData for: ${entry.filename}`);
-                // Extraemos el archivo escribiéndolo directo al archivo temporal
                 await entry.getData(entryWriter);
-                if (processedCount <= 3) log(`  [DEBUG] getData completed for: ${entry.filename}`);
                 sha1Hex = hash.digest("hex");
-
-                // Verificamos el tamaño real del archivo extraído
                 const entryStat = await entryFile.stat();
-                const contentSize = entryStat.size;
-
-                if (contentSize === 0) {
-                    skipped++;
-                    await untrackTemp(tempEntryPath);
-                    continue;
-                }
-
-                const filePath = stripPrefix ? entry.filename.slice(stripPrefix.length) : entry.filename;
-                const side = determineSideByPath(filePath);
-
-                fileMetas.push({ hash: sha1Hex, path: filePath, fileType: fileType as FileType, side, size: contentSize });
-
-                // LÓGICA DE DE-DUPLICACIÓN MÁGICA
-                if (!uniqueMetas.has(sha1Hex)) {
-                    uniqueMetas.set(sha1Hex, { hash: sha1Hex, path: filePath, fileType: fileType as FileType, side, size: contentSize });
-                    tempFilesForUpload.set(sha1Hex, tempEntryPath);
-                } else {
-                    dedupSavingsLocal += contentSize;
-                    await untrackTemp(tempEntryPath);
-                }
-
-                const ext = filePath.includes(".") ? filePath.split(".").pop()!.toLowerCase() : "(none)";
-                extCounts.set(ext, (extCounts.get(ext) ?? 0) + 1);
-
-                if (fileMetas.length % 50 === 0) {
-                    log(`  Progress: ${fileMetas.length} files scanned...`);
-                }
-
+                contentSize = entryStat.size;
             } finally {
-                // Cerramos el archivo, pero NO borramos todavía - necesitamos para batch upload
-                try {
-                    entryFile.close();
-                } catch { /* Ignorar si ya fue cerrado */ }
+                try { entryFile.close(); } catch { /* Ignorar si ya fue cerrado */ }
+            }
+
+            if (contentSize === 0) {
+                skipped++;
+                await untrackTemp(tempEntryPath);
+                continue;
+            }
+
+            const filePath = stripPrefix ? entry.filename.slice(stripPrefix.length) : entry.filename;
+            const side = determineSideByPath(filePath);
+            const meta: FileMeta = { hash: sha1Hex, path: filePath, fileType: fileType as FileType, side, size: contentSize };
+
+            totalFiles++;
+            pendingVersionFiles.push(meta);
+
+            if (!knownHashes.has(sha1Hex) && !pendingFiles.has(sha1Hex)) {
+                pendingFiles.set(sha1Hex, { meta, tempPath: tempEntryPath });
+            } else {
+                dedupSavingsLocal += contentSize;
+                await untrackTemp(tempEntryPath);
+            }
+
+            const ext = filePath.includes(".") ? filePath.split(".").pop()!.toLowerCase() : "(none)";
+            extCounts.set(ext, (extCounts.get(ext) ?? 0) + 1);
+
+            if (pendingFiles.size >= MICRO_BATCH_SIZE || pendingVersionFiles.length >= MICRO_BATCH_SIZE * 2) {
+                await flushMicroBatch();
+                if (Date.now() - lastHeartbeatAt > 15_000 || totalFiles % 50 === 0) {
+                    const progress = Math.min(95, 20 + Math.round((processedCount / totalEntries) * 75));
+                    await updateProcessingJob(jobId, { progress });
+                    lastHeartbeatAt = Date.now();
+                    log(`  Progress: ${totalFiles} files processed (${uploaded} uploaded, ${crossJobSkipped} reused)...`);
+                }
             }
         }
 
         await zipReader.close();
+        await flushMicroBatch();
 
-        // 4. Check database for existing files (chunked — evita queries gigantes)
-        log(`  Checking database for ${uniqueMetas.size} unique files (chunks of ${INSERT_CHUNK_SIZE})...`);
-
-        const allHashes = Array.from(uniqueMetas.keys());
-        const existingHashes = new Set<string>();
-        for (let i = 0; i < allHashes.length; i += INSERT_CHUNK_SIZE) {
-            const chunkHashes = allHashes.slice(i, i + INSERT_CHUNK_SIZE);
-            if (chunkHashes.length === 0) continue;
-            const existingFiles = await db.select({ hash: modpackFilesTable.hash })
-                .from(modpackFilesTable)
-                .where(inArray(modpackFilesTable.hash, chunkHashes));
-            for (const ef of existingFiles) existingHashes.add(ef.hash);
-        }
-
-        // 5. Build upload list from files not in database
-        const uploadList: Array<{ key: string; filePath: string; contentType?: string }> = [];
-        
-        uniqueMetas.forEach((pf, hash) => {
-            if (!existingHashes.has(hash)) {
-                const tempPath = tempFilesForUpload.get(hash)!;
-                uploadList.push({ key: getFileKey(hash), filePath: tempPath, contentType: "application/octet-stream" });
-            } else {
-                crossJobSkipped++;
-            }
-        });
-
-        log(`  ${uploadList.length} files to upload, ${crossJobSkipped} already in database.`);
-
-        // 6. Batch upload: streaming + concurrencia del perfil auto-detectado
-        const result = await batchUploadFromPaths(uploadList, profile.uploadConcurrency);
-        uploaded = result.uploaded;
-        log(`  ${result.uploaded} files uploaded to R2, ${result.skipped} failed.`);
-
-        if (result.skipped > 0) {
-            throw new Error(`${result.skipped} of ${uploadList.length} files failed to upload to R2`);
-        }
-
-        // Limpiar todos los archivos temporales de entrada
-        for (const tempPath of tempFilesForUpload.values()) {
-            await untrackTemp(tempPath);
-        }
-        tempFilesForUpload.clear();
-
-        await updateProcessingJob(jobId, { progress: 40 });
-
-        const uploadEnd = Date.now();
-        log(`  ${crossJobSkipped} already in DB, ${dedupSavingsLocal > 0 ? `${(dedupSavingsLocal / 1024 / 1024).toFixed(2)} MB deduped within ZIP` : "no intra-ZIP dupes"}`);
-        log(`  All uploads done in ${((uploadEnd - start) / 1000).toFixed(1)}s`);
-        log(`  Inserting DB records...`);
-
-        const insertStart = Date.now();
-        const fileRows = Array.from(uniqueMetas.values()).map((pf) => ({
-            hash: pf.hash,
-            size: String(pf.size),
-            mimeType: "application/octet-stream" as string | null,
-        }));
-
-        const versionFileRows = fileMetas.map((pf) => ({
-            fileHash: pf.hash,
-            modpackVersionId: versionId,
-            path: pf.path,
-            fileType: pf.fileType,
-            side: pf.side,
-        }));
-
-        for (let i = 0; i < fileRows.length; i += INSERT_CHUNK_SIZE) {
-            const chunk = fileRows.slice(i, i + INSERT_CHUNK_SIZE);
-            await db.insert(modpackFilesTable).values(chunk).onConflictDoNothing();
-        }
-
-        for (let i = 0; i < versionFileRows.length; i += INSERT_CHUNK_SIZE) {
-            const chunk = versionFileRows.slice(i, i + INSERT_CHUNK_SIZE);
-            await db.insert(modpackVersionFilesTable).values(chunk).onConflictDoNothing();
-        }
-
-        await updateProcessingJob(jobId, { progress: 80 });
+        log(`  Summary: ${totalFiles} files (${uploaded} uploaded, ${crossJobSkipped} already in DB, ${skipped} skipped${dedupSavingsLocal > 0 ? `, ${(dedupSavingsLocal / 1024 / 1024).toFixed(2)} MB deduped intra-ZIP` : ""})`);
         log(`  ✅ Completed in ${((Date.now() - start) / 1000).toFixed(1)}s`);
         await updateProcessingJob(jobId, { status: ProcessingJobStatus.COMPLETED, progress: 100 });
 

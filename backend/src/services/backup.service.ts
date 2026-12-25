@@ -24,7 +24,14 @@ import {
     adAnalyticsDailyTable,
 } from "@/db/schema.ts";
 import { eq, sql } from "drizzle-orm";
-import { uploadObject, downloadObject, deleteObject } from "@/lib/r2.ts";
+import {
+    uploadObject,
+    uploadFileFromPath,
+    downloadObject,
+    deleteObject,
+    generatePresignedDownloadUrl,
+} from "@/lib/r2.ts";
+import { getWorkerTempDir } from "@/lib/auto-tune.ts";
 
 // ── Table Registry ─────────────────────────────────
 
@@ -280,6 +287,96 @@ export async function uploadBackupToR2(payload: object, r2Key: string): Promise<
 }
 
 /**
+ * Export selected tables directly to a JSON temp file in paginated chunks
+ * (avoids loading entire tables + JSON.stringify + TextEncoder buffer in RAM).
+ */
+export async function exportTablesToFile(
+    tableKeys: string[],
+    onProgress?: (table: string, index: number, total: number) => void,
+    chunkSize = 500,
+): Promise<{ filePath: string; counts: Record<string, number>; totalRecords: number }> {
+    const tmpDir = getWorkerTempDir();
+    const filePath = await Deno.makeTempFile({ dir: tmpDir, prefix: "backup_", suffix: ".json" });
+    const file = await Deno.open(filePath, { write: true, create: true, truncate: true });
+    const encoder = new TextEncoder();
+    const counts: Record<string, number> = {};
+    let totalRecords = 0;
+
+    const writeStr = async (str: string) => {
+        const bytes = encoder.encode(str);
+        let offset = 0;
+        while (offset < bytes.byteLength) {
+            offset += await file.write(bytes.subarray(offset));
+        }
+    };
+
+    try {
+        await writeStr(`{"version":"1.0","createdAt":${JSON.stringify(new Date().toISOString())},"tables":{`);
+        let wroteTable = false;
+
+        for (let i = 0; i < tableKeys.length; i++) {
+            const key = tableKeys[i];
+            const entry = TABLE_REGISTRY[key];
+            if (!entry) continue;
+
+            onProgress?.(key, i, tableKeys.length);
+
+            if (wroteTable) await writeStr(",");
+            wroteTable = true;
+            await writeStr(`${JSON.stringify(entry.tableName)}:[`);
+
+            const cols = selectColumns(entry);
+            let offset = 0;
+            let tableCount = 0;
+
+            while (true) {
+                const baseQuery = cols
+                    ? db.select(cols).from(entry.table)
+                    : db.select().from(entry.table);
+                const rows = await baseQuery.limit(chunkSize).offset(offset);
+                if (!rows.length) break;
+
+                for (const row of rows) {
+                    if (tableCount > 0) await writeStr(",");
+                    await writeStr(JSON.stringify(row));
+                    tableCount++;
+                }
+
+                if (rows.length < chunkSize) break;
+                offset += rows.length;
+            }
+
+            await writeStr("]");
+            counts[key] = tableCount;
+            totalRecords += tableCount;
+        }
+
+        const metadata = {
+            includedTables: tableKeys.filter((k) => TABLE_REGISTRY[k]),
+            tableCounts: counts,
+            totalRecords,
+        };
+        await writeStr(`},"metadata":${JSON.stringify(metadata)}}`);
+    } catch (err) {
+        try { file.close(); } catch { /* ignore */ }
+        try { await Deno.remove(filePath); } catch { /* ignore */ }
+        throw err;
+    }
+
+    file.close();
+    return { filePath, counts, totalRecords };
+}
+
+/**
+ * Upload a backup temp file to R2 (uses streaming presigned PUT in low-RAM profiles).
+ */
+export async function uploadBackupFileToR2(filePath: string, r2Key: string): Promise<void> {
+    const stat = await Deno.stat(filePath);
+    await uploadFileFromPath(r2Key, filePath, "application/json");
+    log(`[BACKUP] Uploaded ${r2Key} (${stat.size} bytes)`);
+}
+
+/**
  * Download and parse a backup JSON from R2.
  */
 export async function downloadBackupFromR2(r2Key: string): Promise<any> {
@@ -288,31 +385,8 @@ export async function downloadBackupFromR2(r2Key: string): Promise<any> {
     return JSON.parse(body);
 }
 
-async function getBackupS3Client() {
-    const { S3Client } = await import("@aws-sdk/client-s3");
-    const { FetchHttpHandler } = await import("@smithy/fetch-http-handler");
-    const accountId = Deno.env.get("R2_ACCOUNT_ID")!;
-    return new S3Client({
-        region: "auto",
-        endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
-        forcePathStyle: true,
-        credentials: {
-            accessKeyId: Deno.env.get("R2_ACCESS_KEY_ID")!,
-            secretAccessKey: Deno.env.get("R2_SECRET_ACCESS_KEY")!,
-        },
-        requestHandler: new FetchHttpHandler({}),
-    });
-}
-
 export async function getBackupDownloadUrl(r2Key: string, expiresIn = 3600): Promise<string> {
-    const client = await getBackupS3Client();
-    const { GetObjectCommand } = await import("@aws-sdk/client-s3");
-    const { getSignedUrl } = await import("@aws-sdk/s3-request-presigner");
-    const command = new GetObjectCommand({
-        Bucket: Deno.env.get("R2_BUCKET")!,
-        Key: r2Key,
-    });
-    return getSignedUrl(client, command, { expiresIn });
+    return generatePresignedDownloadUrl(r2Key, expiresIn);
 }
 
 /**

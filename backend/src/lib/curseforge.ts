@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
 import type { CurseForgeProjectInfo, CurseForgeFileInfo } from "@/types/curseforge.ts";
 import { log } from "@/lib/logger.ts";
+import { getRuntimeEnv } from "@/worker/runtime-config.ts";
 
 const BASE_URL = "https://api.curseforge.com/v1";
 const API_TIMEOUT = 30_000;
 const DOWNLOAD_TIMEOUT = 120_000;
 
 function getApiKey(): string {
-    const key = Deno.env.get("CURSEFORGE_API_KEY");
-    if (!key) throw new Error("CURSEFORGE_API_KEY environment variable is not set");
+    const key = getRuntimeEnv("CURSEFORGE_API_KEY");
+    if (!key) throw new Error("CURSEFORGE_API_KEY is not configured in runtime or environment");
     return key;
 }
 

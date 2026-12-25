@@ -1,5 +1,6 @@
 import { log } from "@/lib/logger.ts";
 import { getWorkerProfile } from "@/lib/auto-tune.ts";
+import { getRuntimeEnv } from "@/worker/runtime-config.ts";
 
 // ============================================================================
 // Helpers puros (strings) – NO usan aws-sdk. Importa desde aquí si solo
@@ -24,48 +25,77 @@ export {
     getUserCapeUrl,
 } from "@/lib/r2-keys.ts";
 
-// Config lazy – no bloquear importación.
+// Config lazy – lee primero de runtime-config (en memoria) y luego de Deno.env.
 function getEnv(): { accountId: string; bucket: string; publicDomain: string } {
-    const accountId = Deno.env.get("R2_ACCOUNT_ID") ?? "";
-    const bucket = Deno.env.get("R2_BUCKET") ?? "";
-    const publicDomain = Deno.env.get("R2_PUBLIC_DOMAIN") ?? "";
+    const accountId = getRuntimeEnv("R2_ACCOUNT_ID") ?? "";
+    const bucket = getRuntimeEnv("R2_BUCKET") ?? "";
+    const publicDomain = getRuntimeEnv("R2_PUBLIC_DOMAIN") ?? "";
     if (!accountId || !bucket) {
-        throw new Error("R2 missing in environment");
+        throw new Error("R2 missing in runtime configuration or environment");
     }
     return { accountId, bucket, publicDomain };
 }
 
 let _s3Client: any = null;
+let _s3Fingerprint: string | null = null;
+
+export function resetR2Client(): void {
+    _s3Client = null;
+    _s3Fingerprint = null;
+}
 
 async function getS3Client() {
-    if (!_s3Client) {
-        const { accountId, bucket, publicDomain } = getEnv();
+    const { accountId, bucket } = getEnv();
+    const accessKeyId = getRuntimeEnv("R2_ACCESS_KEY_ID") ?? "";
+    const secretAccessKey = getRuntimeEnv("R2_SECRET_ACCESS_KEY") ?? "";
+    if (!accessKeyId || !secretAccessKey) {
+        throw new Error("R2 credentials missing in runtime configuration or environment");
+    }
+    const fingerprint = `${accountId}:${bucket}:${accessKeyId.slice(0, 6)}:${secretAccessKey.length}`;
+    if (!_s3Client || _s3Fingerprint !== fingerprint) {
         // Lazy imports solo cuando realmente se necesita.
         const { S3Client } = await import("@aws-sdk/client-s3");
-        const { getSignedUrl } = await import("@aws-sdk/s3-request-presigner");
         const { FetchHttpHandler: SmithyFetchHttpHandler } = await import("@smithy/fetch-http-handler");
         _s3Client = new S3Client({
             region: "auto",
             endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
             forcePathStyle: true,
             credentials: {
-                accessKeyId: Deno.env.get("R2_ACCESS_KEY_ID")!,
-                secretAccessKey: Deno.env.get("R2_SECRET_ACCESS_KEY")!,
+                accessKeyId,
+                secretAccessKey,
             },
             requestHandler: new SmithyFetchHttpHandler({}),
             requestChecksumCalculation: "WHEN_REQUIRED",
             responseChecksumValidation: "WHEN_REQUIRED",
         });
+        _s3Fingerprint = fingerprint;
     }
     return _s3Client;
 }
 
-export async function generatePresignedUploadUrl(key: string, expiresIn = 3600): Promise<string> {
+export async function generatePresignedUploadUrl(
+    key: string,
+    expiresIn = 3600,
+    contentType?: string,
+): Promise<string> {
     const { bucket } = getEnv();
     const { PutObjectCommand } = await import("@aws-sdk/client-s3");
     const { getSignedUrl } = await import("@aws-sdk/s3-request-presigner");
     const client = await getS3Client();
-    const command = new PutObjectCommand({ Bucket: bucket, Key: key });
+    const command = new PutObjectCommand({
+        Bucket: bucket,
+        Key: key,
+        ...(contentType ? { ContentType: contentType } : {}),
+    });
+    return getSignedUrl(client, command, { expiresIn });
+}
+
+export async function generatePresignedDownloadUrl(key: string, expiresIn = 3600): Promise<string> {
+    const { bucket } = getEnv();
+    const { GetObjectCommand } = await import("@aws-sdk/client-s3");
+    const { getSignedUrl } = await import("@aws-sdk/s3-request-presigner");
+    const client = await getS3Client();
+    const command = new GetObjectCommand({ Bucket: bucket, Key: key });
     return getSignedUrl(client, command, { expiresIn });
 }
 
@@ -233,21 +263,32 @@ export async function uploadStreamObject(key: string, stream: ReadableStream, co
     await client.send(command);
 }
 
-// Sube un archivo local a R2. Bufferiza en RAM (firma SigV4 correcta).
-// Solo archivos enormes (>100 MB, rarísimos como entries de mod) van por
-// PUT presignado + fetch, que no firma el payload y admite streaming.
-const HUGE_FILE_BYTES = 100 * 1024 * 1024;
-
+// Sube un archivo local a R2 respetando el perfil de auto-tune:
+// - Si `forceStreamingUpload` es true o el archivo supera `bufferedUploadMaxBytes`
+//   (2MB survival / 4MB small / 8MB standard), usa PUT prefirmado + file.readable
+//   para no cargar archivos completos en RAM.
+// - Archivos pequeños se suben bufferizados (evita overhead de presign).
 export async function uploadFileFromPath(key: string, filePath: string, contentType?: string): Promise<void> {
     const stat = await Deno.stat(filePath);
+    const profile = getWorkerProfile();
+    const shouldStream = profile.forceStreamingUpload || stat.size > profile.bufferedUploadMaxBytes;
 
-    if (stat.size > HUGE_FILE_BYTES) {
-        const uploadUrl = await generatePresignedUploadUrl(key, 3600);
+    if (shouldStream && stat.size > 0) {
+        const uploadUrl = await generatePresignedUploadUrl(key, 3600, contentType);
         const file = await Deno.open(filePath, { read: true });
         try {
-            const res = await fetch(uploadUrl, { method: "PUT", body: file.readable });
+            const headers: Record<string, string> = {
+                "Content-Length": String(stat.size),
+            };
+            if (contentType) headers["Content-Type"] = contentType;
+            const res = await fetch(uploadUrl, {
+                method: "PUT",
+                headers,
+                body: file.readable,
+            });
             if (!res.ok) {
-                throw new Error(`Presigned PUT failed: ${res.status} ${res.statusText}`);
+                const detail = await res.text().catch(() => "");
+                throw new Error(`Presigned PUT failed: ${res.status} ${res.statusText}${detail ? ` - ${detail.slice(0, 200)}` : ""}`);
             }
             await res.arrayBuffer(); // drenar
         } finally {

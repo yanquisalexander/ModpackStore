@@ -2,6 +2,9 @@
     "tasks": {
         "start": "deno run --allow-net --allow-read --allow-env --allow-write --allow-ffi --env-file=.env src/index.ts",
         "dev": "deno run --allow-net --allow-read --allow-env --allow-write --allow-ffi --allow-sys --env-file=.env --watch src/index.ts",
+        "worker": "deno run --allow-net --allow-read --allow-env --allow-write --allow-ffi --allow-sys --allow-run=df --env-file=.env src/worker/worker-entry.ts",
+        "worker:check": "deno run --allow-net --allow-read --allow-env --allow-write --allow-ffi --allow-sys --allow-run=df src/worker/worker-entry.ts --check",
+        "worker:compile": "deno compile --allow-net --allow-read --allow-env --allow-write --allow-ffi --allow-sys --allow-run=df --include node_modules/bullmq/dist/cjs/commands --output dist/modpack-worker src/worker/worker-entry.ts",
         "cli": "deno run -A --env-file=.env src/cli/index.ts",
         "db:generate": "deno run -A npm:drizzle-kit generate",
         "db:migrate": "deno run -A npm:drizzle-kit migrate",

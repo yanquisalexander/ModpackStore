@@ -1,0 +1,225 @@
+name: Build Worker Artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (optional, defaults to worker-latest)"
+        required: false
+        default: "worker-latest"
+  push:
+    tags:
+      - "worker-v*"
+    branches:
+      - main
+    paths:
+      - "backend/src/worker/**"
+      - "backend/src/jobs/**"
+      - "backend/src/lib/auto-tune.ts"
+      - "backend/src/lib/r2.ts"
+      - "backend/src/lib/r2-keys.ts"
+      - "backend/src/lib/curseforge.ts"
+      - "backend/src/lib/logger.ts"
+      - "backend/src/db/client.ts"
+      - "backend/src/db/kv.ts"
+      - "backend/src/db/schema.ts"
+      - "backend/src/services/redis.ts"
+      - "backend/src/services/backup.service.ts"
+      - "backend/src/services/worker-registry.service.ts"
+      - "backend/deno.jsonc"
+      - "backend/deno.lock"
+      - "backend/Dockerfile"
+      - "backend/docker-entrypoint.sh"
+      - "backend/scripts/install-worker.sh"
+      - "shared/errors.ts"
+      - ".github/workflows/build-worker.yml"
+
+permissions:
+  contents: write
+  packages: write
+
+env:
+  DENO_VERSION: "2.x"
+  REGISTRY: ghcr.io
+
+jobs:
+  build-tarball:
+    name: Build Worker Tarball
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Package worker-only tarball
+        run: |
+          mkdir -p dist/pkg/backend/src dist/pkg/shared
+          cp backend/deno.jsonc backend/deno.lock backend/docker-entrypoint.sh dist/pkg/backend/
+          cp backend/src/constants.ts dist/pkg/backend/src/
+          cp -r backend/src/worker backend/src/jobs backend/src/lib backend/src/db backend/src/services backend/src/types dist/pkg/backend/src/
+          cp -r backend/scripts dist/pkg/backend/scripts
+          cp shared/errors.ts dist/pkg/shared/errors.ts
+          tar -czf dist/modpack-worker.tar.gz -C dist/pkg backend shared
+          cp backend/scripts/install-worker.sh dist/install-worker.sh
+          chmod +x dist/install-worker.sh
+          ls -lh dist/
+
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: worker-tarball
+          path: |
+            dist/modpack-worker.tar.gz
+            dist/install-worker.sh
+
+  build-binary:
+    name: Compile Deno Binary (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            smoke_test: true
+          - arch: linux-aarch64
+            target: aarch64-unknown-linux-gnu
+            smoke_test: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: ${{ env.DENO_VERSION }}
+
+      - name: Install npm deps for BullMQ Lua scripts
+        working-directory: backend
+        run: |
+          deno install --node-modules-dir=auto
+          deno check src/worker/worker-entry.ts
+
+      - name: Compile standalone worker binary
+        working-directory: backend
+        run: |
+          mkdir -p ../dist
+          INCLUDE_ARGS=""
+          if [ -d "node_modules/bullmq/dist/cjs/commands" ]; then
+            INCLUDE_ARGS="--include node_modules/bullmq/dist/cjs/commands"
+          elif [ -d "node_modules/.deno" ]; then
+            CMD_DIR=$(find node_modules/.deno -type d -path "*/bullmq/dist/cjs/commands" | head -n 1 || true)
+            if [ -n "$CMD_DIR" ]; then
+              INCLUDE_ARGS="--include $CMD_DIR"
+            fi
+          fi
+          echo "Using include args: $INCLUDE_ARGS"
+          deno compile \
+            --target "${{ matrix.target }}" \
+            --output "../dist/modpack-worker-${{ matrix.arch }}" \
+            --node-modules-dir=auto \
+            --allow-net --allow-read --allow-env --allow-write --allow-ffi --allow-sys --allow-run=df \
+            $INCLUDE_ARGS \
+            src/worker/worker-entry.ts
+          ls -lh "../dist/modpack-worker-${{ matrix.arch }}"
+
+      - name: Smoke test binary
+        if: ${{ matrix.smoke_test }}
+        run: |
+          chmod +x "dist/modpack-worker-${{ matrix.arch }}"
+          "./dist/modpack-worker-${{ matrix.arch }}" --version
+          "./dist/modpack-worker-${{ matrix.arch }}" --check
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: worker-binary-${{ matrix.arch }}
+          path: dist/modpack-worker-${{ matrix.arch }}
+
+  build-docker:
+    name: Build & Push Docker Worker (multi-arch)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: meta
+        run: |
+          IMAGE="${{ env.REGISTRY }}/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/modpack-worker"
+          if [[ "${{ github.ref }}" == refs/tags/worker-v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            echo "tags=${IMAGE}:${TAG},${IMAGE}:worker-latest" >> "$GITHUB_OUTPUT"
+          else
+            echo "tags=${IMAGE}:worker-latest,${IMAGE}:sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and push worker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: backend/Dockerfile
+          target: worker
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  publish-release:
+    name: Publish Worker Release
+    needs: [build-tarball, build-binary]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum modpack-worker.tar.gz modpack-worker-linux-x86_64 modpack-worker-linux-aarch64 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Determine release tag
+        id: rel
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/worker-v* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "title=ModpackStore Worker ${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=worker-latest" >> "$GITHUB_OUTPUT"
+            echo "title=ModpackStore Worker (latest)" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.rel.outputs.tag }}
+          name: ${{ steps.rel.outputs.title }}
+          prerelease: ${{ steps.rel.outputs.prerelease }}
+          make_latest: "false"
+          files: |
+            release-assets/install-worker.sh
+            release-assets/modpack-worker.tar.gz
+            release-assets/modpack-worker-linux-x86_64
+            release-assets/modpack-worker-linux-aarch64
+            release-assets/SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -15,6 +15,7 @@ import { downloadObjectToFile, deleteObject, getFileKey, batchUploadFromPaths } 
 import { getFileAndDownloadUrl, downloadFileWithHash } from "@/lib/curseforge.ts";
 import {
     getWorkerProfile,
+    getWorkerTempDir,
     isMemoryPressured,
     isMemoryCritical,
     maybeGc,
@@ -153,19 +154,85 @@ export async function curseforgeImportJob(job: Job) {
         log(`  VersionId: ${versionId}`);
         log(`  Mods: ${manifest.files.length}`);
 
-        // ── Step 0: Pre-chequeo de disco (fallar rápido, no OOM a mitad) ──
-        const tmpDir = Deno.env.get("TMPDIR") || "/tmp";
+        // ── Step 0: Pre-chequeo de disco (micro-lotes reducen drásticamente el pico) ──
+        const tmpDir = getWorkerTempDir();
+        const microBatchSize = Math.max(1, profile.microBatchSize);
         const diskFree = getDiskFreeBytes(tmpDir);
-        // Estimación conservadora: el ZIP + los mods descargados + overrides.
-        // Sin los tamaños aún, exigimos al menos 512MB libres para packs con mods.
-        if (manifest.files.length > 0 && diskFree !== null && diskFree < 512 * 1024 * 1024) {
+        const minFreeBytes = 256 * 1024 * 1024;
+        if (manifest.files.length > 0 && diskFree !== null && diskFree < minFreeBytes) {
             throw new Error(
-                `LOW_DISK: only ${(diskFree / 1024 / 1024).toFixed(0)}MB free in ${tmpDir}, need ~512MB minimum. Aborting cleanly.`,
+                `LOW_DISK: only ${(diskFree / 1024 / 1024).toFixed(0)}MB free in ${tmpDir}, need ~256MB minimum. Aborting cleanly.`,
             );
         }
 
+        // Helper para subir y borrar cada micro-lote inmediatamente
+        const knownHashes = new Set<string>();
+        let uploadedTotal = 0;
+        let reusedTotal = 0;
+        let lastHeartbeatAt = Date.now();
+
+        const flushBatch = async (
+            tempFiles: Map<string, { meta: FileMeta; tempPath: string }>,
+            versionMetas: FileMeta[],
+        ) => {
+            if (tempFiles.size === 0 && versionMetas.length === 0) return;
+
+            const hashes = Array.from(tempFiles.keys());
+            const existingHashes = await fetchExistingHashes(hashes, profile.insertChunkSize);
+
+            const uploadList: Array<{ key: string; filePath: string; contentType?: string }> = [];
+            for (const [hash, item] of tempFiles) {
+                if (!existingHashes.has(hash)) {
+                    uploadList.push({
+                        key: getFileKey(hash),
+                        filePath: item.tempPath,
+                        contentType: "application/octet-stream",
+                    });
+                } else {
+                    reusedTotal++;
+                }
+            }
+
+            if (uploadList.length > 0) {
+                const uploadResult = await batchUploadFromPaths(uploadList, profile.uploadConcurrency);
+                uploadedTotal += uploadResult.uploaded;
+                if (uploadResult.skipped > 0) {
+                    throw new Error(`${uploadResult.skipped} of ${uploadList.length} files failed to upload to R2`);
+                }
+            }
+
+            for (const item of tempFiles.values()) {
+                await untrackTemp(item.tempPath);
+            }
+
+            const fileRows = Array.from(tempFiles.values()).map(({ meta }) => ({
+                hash: meta.hash,
+                size: String(meta.size),
+                mimeType: "application/octet-stream" as string | null,
+            }));
+            const versionFileRows = versionMetas.map((m) => ({
+                fileHash: m.hash,
+                modpackVersionId: versionId,
+                path: m.path,
+                fileType: m.fileType,
+                side: m.side,
+            }));
+
+            const chunk = profile.insertChunkSize;
+            for (let i = 0; i < fileRows.length; i += chunk) {
+                await db.insert(modpackFilesTable).values(fileRows.slice(i, i + chunk)).onConflictDoNothing();
+            }
+            for (let i = 0; i < versionFileRows.length; i += chunk) {
+                await db.insert(modpackVersionFilesTable).values(versionFileRows.slice(i, i + chunk)).onConflictDoNothing();
+            }
+
+            for (const h of hashes) knownHashes.add(h);
+            tempFiles.clear();
+            versionMetas.length = 0;
+        };
+
         // ── Step 1: Download ZIP from R2 to disk ──
-        tempZipPath = trackTemp(await Deno.makeTempFile({ prefix: "cf-import_", suffix: ".zip" }));
+        tempZipPath = trackTemp(await Deno.makeTempFile({ dir: tmpDir, prefix: "cf-import_", suffix: ".zip" }));
         log(`  Downloading ZIP from R2 to ${tempZipPath}...`);
 
         await downloadObjectToFile(zipR2Key, tempZipPath);
@@ -187,10 +254,11 @@ export async function curseforgeImportJob(job: Job) {
 
         log(`  ZIP entries: ${entries.length}, overrides: ${overrideEntries.length}`);
 
-        // Extract overrides to disk temp files
-        const overrideMetas: FileMeta[] = [];
-        const overrideTempFiles = new Map<string, string>(); // hash -> tempPath
-        const overrideDeduped = new Map<string, string>(); // path -> hash (for dedup within overrides)
+        // Extract overrides in micro-batches (upload + delete immediately)
+        const pendingOverrides = new Map<string, { meta: FileMeta; tempPath: string }>();
+        const pendingOverrideMetas: FileMeta[] = [];
+        const overrideSeenPaths = new Set<string>();
+        let overrideCount = 0;
 
         for (const entry of overrideEntries) {
             if (isMemoryCritical(profile)) {
@@ -200,7 +268,9 @@ export async function curseforgeImportJob(job: Job) {
             const category = determineOverrideCategory(relativePath);
             const adjustedPath = category === "extras" ? relativePath : `${category}/${relativePath.substring(relativePath.indexOf("/") + 1)}`;
 
-            const tempPath = trackTemp(await Deno.makeTempFile({ prefix: "ovr_", suffix: ".dat" }));
+            if (overrideSeenPaths.has(adjustedPath)) continue;
+
+            const tempPath = trackTemp(await Deno.makeTempFile({ dir: tmpDir, prefix: "ovr_", suffix: ".dat" }));
             const entryFile = await Deno.open(tempPath, { write: true, create: true, read: true });
             const writer = new DenoFileWriter(entryFile);
 
@@ -211,8 +281,11 @@ export async function curseforgeImportJob(job: Job) {
                 await origWrite(arr);
             };
 
-            await entry.getData(writer);
-            try { entryFile.close(); } catch { /* pipeTo closed it */ }
+            try {
+                await entry.getData(writer);
+            } finally {
+                try { entryFile.close(); } catch { /* pipeTo closed it */ }
+            }
 
             const sha1 = hash.digest("hex");
             const stat = await Deno.stat(tempPath);
@@ -221,44 +294,53 @@ export async function curseforgeImportJob(job: Job) {
                 continue;
             }
 
-            // Dedup within overrides
-            if (overrideDeduped.has(adjustedPath)) {
-                await untrackTemp(tempPath);
-                continue;
-            }
-            overrideDeduped.set(adjustedPath, sha1);
-
-            if (!overrideTempFiles.has(sha1)) {
-                overrideTempFiles.set(sha1, tempPath);
-            } else {
-                await untrackTemp(tempPath);
-            }
-
-            overrideMetas.push({
+            overrideSeenPaths.add(adjustedPath);
+            overrideCount++;
+            const meta: FileMeta = {
                 hash: sha1,
                 path: adjustedPath,
                 fileType: category,
                 side: determineSide(adjustedPath),
                 size: stat.size,
-            });
+            };
+            pendingOverrideMetas.push(meta);
+
+            if (!knownHashes.has(sha1) && !pendingOverrides.has(sha1)) {
+                pendingOverrides.set(sha1, { meta, tempPath });
+            } else {
+                await untrackTemp(tempPath);
+            }
+
+            if (pendingOverrides.size >= microBatchSize || pendingOverrideMetas.length >= microBatchSize * 2) {
+                await flushBatch(pendingOverrides, pendingOverrideMetas);
+                if (Date.now() - lastHeartbeatAt > 20_000) {
+                    await updateProcessingJob(jobId, { progress: 15 });
+                    lastHeartbeatAt = Date.now();
+                }
+            }
         }
 
+        await flushBatch(pendingOverrides, pendingOverrideMetas);
         await zipReader.close();
         try { zipFileHandle.close(); zipFileHandle = null; } catch { }
+        // Liberar el ZIP inmediatamente después de extraer overrides (antes de bajar mods)
+        if (tempZipPath) {
+            await untrackTemp(tempZipPath);
+            tempZipPath = null;
+        }
 
         await updateProcessingJob(jobId, { progress: 20 });
 
-        // ── Step 3: Download mods from CurseForge API ──
-        log(`  Downloading ${manifest.files.length} mods from CurseForge...`);
-        const modMetas: FileMeta[] = [];
-        const modTempFiles = new Map<string, string>(); // hash -> tempPath
+        // ── Step 3: Download mods from CurseForge API (micro-lotes streaming) ──
+        log(`  Downloading ${manifest.files.length} mods from CurseForge (microBatch=${microBatchSize})...`);
+        const pendingMods = new Map<string, { meta: FileMeta; tempPath: string }>();
+        const pendingModMetas: FileMeta[] = [];
         let downloaded = 0;
         let failed = 0;
 
         // Concurrencia auto-ajustada al perfil (1 en survival/free tier).
         const batchSize = Math.max(1, profile.downloadConcurrency);
         for (let i = 0; i < manifest.files.length; i += batchSize) {
-            // Watermark de memoria: degradar o abortar limpio ANTES del OOM killer.
             const snap = getMemorySnapshot();
             if (isMemoryCritical(profile, snap)) {
                 throw new Error(
@@ -277,15 +359,13 @@ export async function curseforgeImportJob(job: Job) {
 
             const results = await Promise.allSettled(
                 batch.map(async (modFile) => {
-                    // UNA sola llamada API (getFile ya trae downloadUrl + fileLength).
                     const resolved = await getFileAndDownloadUrl(modFile.projectID, modFile.fileID);
                     if (!resolved) {
                         log(`  [SKIP] No file info for ${modFile.projectID}/${modFile.fileID}`);
                         return null;
                     }
 
-                    const tempPath = trackTemp(await Deno.makeTempFile({ prefix: "mod_", suffix: ".dat" }));
-                    // Descarga + hash incremental en un solo pase de I/O.
+                    const tempPath = trackTemp(await Deno.makeTempFile({ dir: tmpDir, prefix: "mod_", suffix: ".dat" }));
                     const dl = await downloadFileWithHash(resolved.downloadUrl, tempPath);
                     if (!dl.ok) {
                         await untrackTemp(tempPath);
@@ -306,137 +386,48 @@ export async function curseforgeImportJob(job: Job) {
 
             for (const r of results) {
                 if (r.status === "fulfilled" && r.value) {
-                    const meta = r.value;
-                    if (!modTempFiles.has(meta.hash)) {
-                        modTempFiles.set(meta.hash, meta.tempPath);
-                        modMetas.push({
-                            hash: meta.hash,
-                            path: meta.path,
-                            fileType: meta.fileType,
-                            side: meta.side,
-                            size: meta.size,
-                        });
-                        downloaded++;
+                    const item = r.value;
+                    const meta: FileMeta = {
+                        hash: item.hash,
+                        path: item.path,
+                        fileType: item.fileType,
+                        side: item.side,
+                        size: item.size,
+                    };
+                    pendingModMetas.push(meta);
+                    if (!knownHashes.has(item.hash) && !pendingMods.has(item.hash)) {
+                        pendingMods.set(item.hash, { meta, tempPath: item.tempPath });
                     } else {
-                        // Duplicate mod (same hash), discard temp file
-                        await untrackTemp(meta.tempPath);
-                        // Still add the version file association
-                        modMetas.push({
-                            hash: meta.hash,
-                            path: meta.path,
-                            fileType: meta.fileType,
-                            side: meta.side,
-                            size: meta.size,
-                        });
-                        downloaded++;
+                        await untrackTemp(item.tempPath);
                     }
+                    downloaded++;
                 } else {
                     failed++;
                 }
             }
 
-            // Update progress between batches
-            const batchProgress = Math.min(20 + Math.round((i + batch.length) / manifest.files.length * 40), 60);
-            if (i % (batchSize * 5) === 0) {
+            if (pendingMods.size >= microBatchSize || pendingModMetas.length >= microBatchSize * 2) {
+                await flushBatch(pendingMods, pendingModMetas);
+            }
+
+            // Heartbeat regular para evitar que otro worker marque el job como stale en conexiones lentas.
+            const batchProgress = Math.min(95, 20 + Math.round((i + batch.length) / Math.max(1, manifest.files.length) * 75));
+            if (i % (batchSize * 5) === 0 || Date.now() - lastHeartbeatAt > 25_000) {
                 await updateProcessingJob(jobId, { progress: batchProgress });
-                log(`  Mods progress: ${downloaded + failed}/${manifest.files.length} (${downloaded} ok, ${failed} failed)`);
+                lastHeartbeatAt = Date.now();
+                log(`  Mods progress: ${downloaded + failed}/${manifest.files.length} (${downloaded} ok, ${failed} failed, ${uploadedTotal} uploaded, ${reusedTotal} reused)`);
             }
         }
 
-        log(`  Mods complete: ${downloaded} downloaded, ${failed} failed`);
-        await updateProcessingJob(jobId, { progress: 60 });
+        await flushBatch(pendingMods, pendingModMetas);
 
-        // ── Step 4: Check DB for existing files (chunked) ──
-        const allHashes = [
-            ...new Set([...modMetas.map((m) => m.hash), ...overrideMetas.map((m) => m.hash)]),
-        ];
-        log(`  Checking ${allHashes.length} unique files against DB (chunks of ${profile.insertChunkSize})...`);
-
-        const existingHashes = await fetchExistingHashes(allHashes, profile.insertChunkSize);
-
-        // ── Step 5: Build upload list (deduplicated by hash) ──
-        // modMetas/overrideMetas contain duplicate hash entries (kept for version associations).
-        // Build from the temp-file maps instead to avoid redundant uploads that OOM.
-        const allTempFiles = new Map<string, string>(); // hash -> tempPath
-        for (const [hash, path] of modTempFiles) {
-            allTempFiles.set(hash, path);
-        }
-        for (const [hash, path] of overrideTempFiles) {
-            if (!allTempFiles.has(hash)) {
-                allTempFiles.set(hash, path);
-            }
-        }
-
-        const uploadList: Array<{ key: string; filePath: string; contentType?: string }> = [];
-        for (const [hash, filePath] of allTempFiles) {
-            if (!existingHashes.has(hash)) {
-                uploadList.push({ key: getFileKey(hash), filePath, contentType: "application/octet-stream" });
-            }
-        }
-
-        log(`  ${uploadList.length} files to upload, ${allHashes.length - uploadList.length} already in DB`);
-
-        // ── Step 6: Batch upload to R2 (streaming + concurrencia del perfil) ──
-        const uploadResult = await batchUploadFromPaths(uploadList, profile.uploadConcurrency);
-        log(`  Uploaded ${uploadResult.uploaded} files, ${uploadResult.skipped} failed`);
-
-        if (uploadResult.skipped > 0) {
-            throw new Error(`${uploadResult.skipped} of ${uploadList.length} files failed to upload to R2`);
-        }
-
-        // Clean up temp files immediately after upload — no longer needed
-        for (const p of modTempFiles.values()) {
-            await untrackTemp(p);
-        }
-        modTempFiles.clear();
-        for (const p of overrideTempFiles.values()) {
-            if (tempPaths.has(p)) await untrackTemp(p);
-        }
-        overrideTempFiles.clear();
-
-        await updateProcessingJob(jobId, { progress: 80 });
-
-        // ── Step 7: Insert DB records (chunks del perfil) ──
-        log(`  Inserting DB records...`);
-
-        // Collect unique file hashes for modpack_files
-        const uniqueFilesMap = new Map<string, { hash: string; size: number }>();
-        for (const meta of [...modMetas, ...overrideMetas]) {
-            if (!uniqueFilesMap.has(meta.hash)) {
-                uniqueFilesMap.set(meta.hash, { hash: meta.hash, size: meta.size });
-            }
-        }
-
-        const fileRows = Array.from(uniqueFilesMap.values()).map((f) => ({
-            hash: f.hash,
-            size: String(f.size),
-            mimeType: "application/octet-stream" as string | null,
-        }));
-
-        const versionFileRows = [...modMetas, ...overrideMetas].map((m) => ({
-            fileHash: m.hash,
-            modpackVersionId: versionId,
-            path: m.path,
-            fileType: m.fileType,
-            side: m.side,
-        }));
-
-        const chunk = profile.insertChunkSize;
-        for (let i = 0; i < fileRows.length; i += chunk) {
-            await db.insert(modpackFilesTable).values(fileRows.slice(i, i + chunk)).onConflictDoNothing();
-        }
-
-        for (let i = 0; i < versionFileRows.length; i += chunk) {
-            await db.insert(modpackVersionFilesTable).values(versionFileRows.slice(i, i + chunk)).onConflictDoNothing();
-        }
-
-        // ── Step 8: Cleanup temp ZIP ──
+        // ── Step 4: Cleanup temp ZIP in R2 ──
         try { await deleteObject(zipR2Key); } catch { /* best effort */ }
 
         const elapsed = ((Date.now() - start) / 1000).toFixed(1);
         log(`  ✅ CurseForge import completed in ${elapsed}s`);
-        log(`     Mods: ${downloaded} downloaded, ${failed} failed`);
-        log(`     Overrides: ${overrideMetas.length} files`);
+        log(`     Mods: ${downloaded} downloaded, ${failed} failed (${uploadedTotal} uploaded, ${reusedTotal} reused)`);
+        log(`     Overrides: ${overrideCount} files`);
         if (degradedCount > 0) log(`     Memory throttled ${degradedCount}x (profile=${profile.name})`);
 
         await updateProcessingJob(jobId, { status: ProcessingJobStatus.COMPLETED, progress: 100 });

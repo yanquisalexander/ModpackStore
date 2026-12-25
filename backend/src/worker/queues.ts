@@ -1,14 +1,45 @@
 import { Queue } from 'bullmq'
 import { getRedisConnection } from '@/services/redis.ts'
 
+export const WORKER_QUEUE_NAMES = [
+    "process-modpack-files",
+    "curseforge-import",
+    "backup-operations",
+] as const;
+
+export type WorkerQueueName = typeof WORKER_QUEUE_NAMES[number];
+
+export function isValidQueueName(value: string): value is WorkerQueueName {
+    return (WORKER_QUEUE_NAMES as readonly string[]).includes(value);
+}
+
 let _processQueue: Queue | null = null;
 let _curseQueue: Queue | null = null;
 let _backupQueue: Queue | null = null;
 
+export async function resetQueues(): Promise<void> {
+    const toClose = [_processQueue, _curseQueue, _backupQueue].filter((q): q is Queue => q !== null);
+    _processQueue = null;
+    _curseQueue = null;
+    _backupQueue = null;
+    await Promise.allSettled(toClose.map((q) => q.close()));
+}
+
+export function getQueueByName(name: WorkerQueueName): Queue {
+    switch (name) {
+        case "process-modpack-files":
+            return getProcessModpackFilesQueue();
+        case "curseforge-import":
+            return getCurseForgeImportQueue();
+        case "backup-operations":
+            return getBackupOperationsQueue();
+    }
+}
+
 export function getProcessModpackFilesQueue(): Queue {
     if (!_processQueue) {
         _processQueue = new Queue('process-modpack-files', {
-            connection: getRedisConnection(),
+            connection: getRedisConnection() as any,
             defaultJobOptions: {
                 removeOnComplete: true,
                 delay: 5_000,
@@ -23,7 +54,7 @@ export function getProcessModpackFilesQueue(): Queue {
 export function getCurseForgeImportQueue(): Queue {
     if (!_curseQueue) {
         _curseQueue = new Queue('curseforge-import', {
-            connection: getRedisConnection(),
+            connection: getRedisConnection() as any,
             defaultJobOptions: {
                 removeOnComplete: true,
                 delay: 5_000,
@@ -38,7 +69,7 @@ export function getCurseForgeImportQueue(): Queue {
 export function getBackupOperationsQueue(): Queue {
     if (!_backupQueue) {
         _backupQueue = new Queue('backup-operations', {
-            connection: getRedisConnection(),
+            connection: getRedisConnection() as any,
             defaultJobOptions: {
                 removeOnComplete: { age: 3600 * 24, count: 50 },
                 removeOnFail: { age: 3600 * 24 * 7, count: 20 },

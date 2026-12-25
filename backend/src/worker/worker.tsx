@@ -2,44 +2,65 @@
 
 import { Worker } from "bullmq";
 import { Hono } from "@hono/hono";
-import { redisConnection } from "@/services/redis.ts";
+import {
+    getRedisConnection,
+    configureRedis,
+    resetRedisConnection,
+} from "@/services/redis.ts";
 import { getJobHandler } from "@/jobs/index.ts";
-import { ProcessModpackFilesQueue, CurseForgeImportQueue } from "@/worker/queues.ts";
-import { db } from "@/db/client.ts";
+import {
+    ProcessModpackFilesQueue,
+    WORKER_QUEUE_NAMES,
+    isValidQueueName,
+    resetQueues,
+    type WorkerQueueName,
+} from "@/worker/queues.ts";
+import { db, configureDatabase, closeDatabase, isDatabaseConfigured } from "@/db/client.ts";
 import { modpackVersionProcessingJobsTable, ProcessingJobStatus } from "@/db/schema.ts";
-import { eq, and, lt, or } from "drizzle-orm";
+import { eq, and, lt, ne, or } from "drizzle-orm";
 import { StatusPage } from "./status-page.tsx";
 import type { StatusPageData } from "./status-page.tsx";
 import { log, getLogBuffer, subscribeLogs } from "@/lib/logger.ts";
-import { cleanupOldTempZips } from "@/lib/r2.ts";
+import { cleanupOldTempZips, resetR2Client } from "@/lib/r2.ts";
 import {
     getWorkerProfile,
+    getWorkerTempDir,
     downgradeProfile,
     forceWorkerProfile,
+    applyProfileOverride,
     formatProfileLine,
     getDiskFreeBytes,
     cleanupOrphanTempFiles,
 } from "@/lib/auto-tune.ts";
-
-log("Initializing worker...");
-
-// Perfil auto-detectado (cgroup/RAM/CPU/disco). Sin env manual: en Render
-// free (512MB) sale `survival` (todo secuencial + streaming), en planes
-// mayores sube solo la concurrencia.
-const workerProfile = getWorkerProfile();
-log(`[AUTOTUNE] ${formatProfileLine(workerProfile)}`);
-
-const LOWMEM_COUNTER_KEY = "worker:lowmem:count";
+import {
+    loadControlPlaneConfig,
+    WorkerControlClient,
+    type HeartbeatDirective,
+} from "@/worker/control-client.ts";
+import { clearRuntimeSecrets, getRuntimeConfig } from "@/worker/runtime-config.ts";
 
 /**
- * Mutex global de jobs pesados: aunque haya 3 BullMQ Workers en el mismo
- * proceso, solo `maxHeavyJobsParallel` jobs pesados corren a la vez.
- * En free tier (survival/small) es 1: elimina el OOM por jobs en paralelo.
+ * Mutex global de jobs pesados: cuando `maxHeavyJobsParallel === 1` (survival/small),
+ * pausa temporalmente los otros BullMQ Workers del proceso mientras corre un job
+ * pesado para evitar lock-hoisting (que un nodo ocupado lockee jobs de otra cola).
  */
 class HeavyJobMutex {
     private active = 0;
     private waiters: Array<() => void> = [];
-    constructor(private readonly max: number) {}
+    constructor(private max: number) {}
+
+    setMax(max: number) {
+        this.max = Math.max(1, max);
+        while (this.active < this.max && this.waiters.length > 0) {
+            const next = this.waiters.shift();
+            if (next) next();
+        }
+    }
+
+    getMax(): number {
+        return this.max;
+    }
+
     async acquire(): Promise<() => void> {
         while (this.active >= this.max) {
             await new Promise<void>((resolve) => this.waiters.push(resolve));
@@ -54,40 +75,82 @@ class HeavyJobMutex {
             if (next) next();
         };
     }
+
     getActive(): number {
         return this.active;
     }
 }
 
-const heavyMutex = new HeavyJobMutex(workerProfile.maxHeavyJobsParallel);
+function parseEnvQueues(): WorkerQueueName[] {
+    const raw = Deno.env.get("WORKER_QUEUES")?.trim();
+    if (!raw) return [...WORKER_QUEUE_NAMES];
+    const parsed = raw.split(",")
+        .map((s) => s.trim())
+        .filter((s): s is WorkerQueueName => isValidQueueName(s));
+    return parsed.length > 0 ? parsed : [...WORKER_QUEUE_NAMES];
+}
+
+function getLockDurationForQueue(queueName: WorkerQueueName): number {
+    if (queueName === "backup-operations") return 300_000;
+    return Math.max(30_000, getWorkerProfile().lockDurationMs);
+}
+
+let server: Deno.HttpServer | null = null;
+let startedAt = Date.now();
+let workerStatus = "initializing";
+let completedCount = 0;
+let failedCount = 0;
+let activeJobId: string | null = null;
+let activeQueueName: WorkerQueueName | null = null;
+let controlClient: WorkerControlClient | null = null;
+let desiredState: "active" | "paused" | "draining" | "revoked" = "active";
+let workerId = "local";
+let cleanupTimer: ReturnType<typeof setInterval> | null = null;
+let isShuttingDown = false;
+let redisErrorBound = false;
+
+const activeWorkers = new Map<WorkerQueueName, Worker>();
+const heavyMutex = new HeavyJobMutex(getWorkerProfile().maxHeavyJobsParallel);
+
+function lowMemCounterKey(): string {
+    return `worker:${workerId}:lowmem:count`;
+}
 
 async function recordLowMemoryAbort(): Promise<void> {
     try {
-        await redisConnection.incr(LOWMEM_COUNTER_KEY);
-        await redisConnection.expire(LOWMEM_COUNTER_KEY, 24 * 3600);
+        const key = lowMemCounterKey();
+        const conn = getRedisConnection();
+        await conn.incr(key);
+        await conn.expire(key, 24 * 3600);
     } catch {
-        // Redis caído: no bloqueamos el job por esto
+        // best effort
+    }
+    if (controlClient) {
+        void controlClient.reportEvent("low_memory", "Worker aborted job due to LOW_MEMORY/LOW_DISK guard", {
+            profile: getWorkerProfile().name,
+        });
     }
 }
 
 async function clearLowMemoryCounter(): Promise<void> {
     try {
-        await redisConnection.del(LOWMEM_COUNTER_KEY);
+        await getRedisConnection().del(lowMemCounterKey());
     } catch {
         // best effort
     }
 }
 
-/** Backoff automático: si hubo ≥2 abortos LOW_MEMORY, bajar un nivel de perfil. */
+/** Backoff automático por worker: si hubo ≥2 abortos LOW_MEMORY, bajar un nivel. */
 async function applyLowMemoryBackoff(): Promise<void> {
     try {
-        const raw = await redisConnection.get(LOWMEM_COUNTER_KEY);
+        const raw = await getRedisConnection().get(lowMemCounterKey());
         const count = raw ? parseInt(raw, 10) : 0;
         if (count >= 2) {
             const lower = downgradeProfile(getWorkerProfile());
             if (lower.name !== getWorkerProfile().name) {
                 forceWorkerProfile(lower);
-                log(`[AUTOTUNE] Backoff: ${count} LOW_MEMORY aborts → profile=${lower.name}`);
+                heavyMutex.setMax(lower.maxHeavyJobsParallel);
+                log(`[AUTOTUNE] Backoff (${workerId}): ${count} LOW_MEMORY aborts → profile=${lower.name}`);
             }
         }
     } catch (err) {
@@ -95,36 +158,192 @@ async function applyLowMemoryBackoff(): Promise<void> {
     }
 }
 
-redisConnection.on("error", (err) => {
-    log("[REDIS_CONNECTION_ERROR]", err);
-    Deno.exit(1);
-});
+function bindRedisErrorHandler() {
+    if (redisErrorBound) return;
+    redisErrorBound = true;
+    getRedisConnection().on("error", (err) => {
+        // NO llamamos Deno.exit(1) ante hipos transitorios: ioredis reintenta solo.
+        log(`[REDIS_CONNECTION_ERROR] ${err instanceof Error ? err.message : String(err)}`);
+        if (workerStatus !== "shutting_down") {
+            workerStatus = "degraded";
+        }
+    });
+    getRedisConnection().on("ready", () => {
+        if (workerStatus === "degraded") {
+            workerStatus = activeJobId ? "busy" : (desiredState === "paused" ? "paused" : "idle");
+            log("[REDIS] Connection restored.");
+        }
+    });
+}
 
-// --- State ---
-let server: Deno.HttpServer | null = null;
-let startedAt = Date.now();
-let workerStatus = "initializing";
-let completedCount = 0;
-let failedCount = 0;
-let activeJobId: string | null = null;
+function createBullWorker(queueName: WorkerQueueName): Worker {
+    const w = new Worker(
+        queueName,
+        async (job) => {
+            const handler = getJobHandler(job.name);
+            if (!handler) {
+                log(`[${queueName}] No handler registered for job type: ${job.name}`);
+                return;
+            }
+
+            const release = await heavyMutex.acquire();
+            // Evitar lock-hoisting: si este nodo solo permite 1 job pesado,
+            // pausar las otras colas locales mientras procesa el job actual.
+            const pausedSiblings: Worker[] = [];
+            if (heavyMutex.getMax() <= 1 && desiredState === "active") {
+                for (const [otherName, otherWorker] of activeWorkers) {
+                    if (otherName !== queueName && !otherWorker.isPaused()) {
+                        try {
+                            await otherWorker.pause();
+                            pausedSiblings.push(otherWorker);
+                        } catch {
+                            // best effort
+                        }
+                    }
+                }
+            }
+
+            try {
+                if (queueName === "curseforge-import") {
+                    const mods = (job.data as { manifest?: { files?: unknown[] } }).manifest?.files?.length ?? "?";
+                    log(`Processing CurseForge import job ${job.id} (${mods} mods)`);
+                } else {
+                    log(`[${queueName}] Processing job ${job.id} (${job.name})`);
+                }
+                activeJobId = job.id ?? null;
+                activeQueueName = queueName;
+                workerStatus = "busy";
+                await handler(job);
+            } finally {
+                activeJobId = null;
+                activeQueueName = null;
+                workerStatus = desiredState === "paused" ? "paused" : (desiredState === "draining" ? "draining" : "idle");
+                if (desiredState === "active") {
+                    for (const sib of pausedSiblings) {
+                        try {
+                            sib.resume();
+                        } catch {
+                            // best effort
+                        }
+                    }
+                }
+                release();
+            }
+        },
+        {
+            connection: getRedisConnection() as any,
+            concurrency: 1,
+            maxStalledCount: 1,
+            lockDuration: getLockDurationForQueue(queueName),
+        },
+    );
+
+    w.on("ready", () => {
+        log(`[QUEUE:${queueName}] Ready and listening.`);
+        if (workerStatus === "initializing") {
+            workerStatus = desiredState === "paused" ? "paused" : "idle";
+        }
+    });
+    w.on("active", (job) => {
+        log(`[QUEUE:${queueName}] Job ${job.id} active.`);
+    });
+    w.on("completed", (job) => {
+        log(`[QUEUE:${queueName}] Job ${job.id} completed.`);
+        completedCount++;
+        if (queueName !== "backup-operations") {
+            void clearLowMemoryCounter();
+        }
+    });
+    w.on("failed", (job, err) => {
+        log(`[QUEUE:${queueName}] Job ${job?.id ?? "unknown"} failed: ${err.message}`);
+        failedCount++;
+        if (err.message.includes("LOW_MEMORY") || err.message.includes("LOW_DISK")) {
+            void recordLowMemoryAbort();
+        }
+    });
+    w.on("error", (err) => {
+        log(`[QUEUE:${queueName}:ERROR] ${err instanceof Error ? err.message : String(err)}`);
+    });
+
+    if (desiredState === "paused" || desiredState === "draining") {
+        void w.pause().catch(() => {});
+    }
+
+    return w;
+}
+
+async function syncQueues(targetQueues: WorkerQueueName[]): Promise<void> {
+    const desired = new Set<WorkerQueueName>(targetQueues);
+
+    // 1. Cerrar colas que ya no están asignadas (espera a que termine job en curso)
+    for (const [name, instance] of [...activeWorkers.entries()]) {
+        if (!desired.has(name)) {
+            log(`[QUEUE:${name}] Unassigning queue (draining active job if any)...`);
+            activeWorkers.delete(name);
+            await instance.close().catch((err) => {
+                log(`[QUEUE:${name}:WARN] Close error: ${err}`);
+            });
+        }
+    }
+
+    // 2. Solo abrir colas si Redis está configurado (en enrollment sin colas, no conecta)
+    if (desired.size > 0 && !getRuntimeConfig().redisUrl && !Deno.env.get("REDIS_URL")) {
+        log("[QUEUES] Skipping worker start: no Redis credentials available yet.");
+        return;
+    }
+
+    for (const name of desired) {
+        if (!activeWorkers.has(name)) {
+            log(`[QUEUE:${name}] Assigning queue...`);
+            activeWorkers.set(name, createBullWorker(name));
+        }
+    }
+
+    if (activeWorkers.size === 0 && workerStatus !== "shutting_down") {
+        workerStatus = desiredState === "paused" ? "paused" : "idle";
+    }
+}
+
+async function applyDesiredState(nextState: "active" | "paused" | "draining" | "revoked") {
+    desiredState = nextState;
+    if (nextState === "paused" || nextState === "draining") {
+        workerStatus = nextState;
+        await Promise.allSettled([...activeWorkers.values()].map((w) => w.pause()));
+    } else if (nextState === "active") {
+        workerStatus = activeJobId ? "busy" : "idle";
+        for (const w of activeWorkers.values()) {
+            try {
+                w.resume();
+            } catch {
+                // ignore
+            }
+        }
+    }
+}
+
+async function closeAllBullWorkers(): Promise<void> {
+    const instances = [...activeWorkers.values()];
+    activeWorkers.clear();
+    await Promise.allSettled(instances.map((w) => w.close()));
+}
 
 // --- Status HTTP server ---
 const app = new Hono();
 
-// Endpoint ultra-ligero para el Healthcheck de Render
 app.get("/health", (c) => c.text("OK", 200));
-
 app.get("/", (c) => c.body(null, 204));
 
 app.get("/status", async (c) => {
     const [jobCounts, memory, systemMemory] = await Promise.all([
-        ProcessModpackFilesQueue.getJobCounts().catch(() => null),
+        (activeWorkers.has("process-modpack-files") || Deno.env.get("REDIS_URL"))
+            ? ProcessModpackFilesQueue.getJobCounts().catch(() => null)
+            : Promise.resolve(null),
         Promise.resolve(Deno.memoryUsage()),
         Promise.resolve(Deno.systemMemoryInfo()).catch(() => null),
     ]);
 
     const profile = getWorkerProfile();
-    const diskFree = getDiskFreeBytes(Deno.env.get("TMPDIR") || "/tmp");
+    const diskFree = getDiskFreeBytes(getWorkerTempDir());
 
     const data: StatusPageData = {
         status: workerStatus,
@@ -132,7 +351,7 @@ app.get("/status", async (c) => {
         completed: completedCount,
         failed: failedCount,
         activeJobId,
-        queueName: "process-modpack-files",
+        queueName: [...activeWorkers.keys()].join(", ") || "(none)",
         jobCounts: (jobCounts ?? { waiting: 0, active: 0, completed: 0, failed: 0, delayed: 0 }) as StatusPageData["jobCounts"],
         memory: {
             rss: memory.rss,
@@ -160,20 +379,27 @@ app.get("/status/stream", (c) => {
     const { readable, writable } = new TransformStream<Uint8Array>();
     const writer = writable.getWriter();
     const encoder = new TextEncoder();
+    let closed = false;
 
-    // Nota: Asegúrate que getLogBuffer() no crezca infinitamente en logger.ts
+    const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        unsub();
+        writer.close().catch(() => {});
+    };
+
+    const safeWrite = (line: string) => {
+        if (closed) return;
+        writer.write(encoder.encode(`data: ${line}\n\n`)).catch(() => cleanup());
+    };
+
+    const unsub = subscribeLogs(safeWrite);
+
     for (const line of getLogBuffer()) {
-        writer.write(encoder.encode(`data: ${line}\n\n`));
+        safeWrite(line);
     }
 
-    const unsub = subscribeLogs((line) => {
-        writer.write(encoder.encode(`data: ${line}\n\n`));
-    });
-
-    c.req.raw.signal.addEventListener("abort", () => {
-        unsub();
-        writer.close();
-    });
+    c.req.raw.signal.addEventListener("abort", cleanup);
 
     return new Response(readable, {
         headers: {
@@ -186,7 +412,6 @@ app.get("/status/stream", (c) => {
 
 function startServer() {
     if (server) return;
-
     const desiredPort = (() => {
         try {
             return Number(Deno.env.get("WORKER_PORT") ?? 0);
@@ -195,51 +420,65 @@ function startServer() {
         }
     })();
 
-    const serveOptions = {
-        port: desiredPort > 0 ? desiredPort : 0,
-        onListen: (addr: Deno.NetAddr) => {
-            log(`Worker status server listening on port ${addr.port}`);
-        },
-    };
+    // Si WORKER_PORT no está definido en modo standalone/enrollment, no abrir puerto público innecesario
+    if (desiredPort <= 0 && controlClient) {
+        return;
+    }
 
-    server = Deno.serve(serveOptions, app.fetch);
+    server = Deno.serve(
+        {
+            port: desiredPort > 0 ? desiredPort : 0,
+            onListen: (addr: Deno.NetAddr) => {
+                log(`Worker status server listening on port ${addr.port}`);
+            },
+        },
+        app.fetch,
+    );
 }
 
-// --- Recovery: Recuperación en lotes para no saturar memoria ---
+// --- Recovery protegido con lock distribuido + filtro correcto por tipo ---
 async function recoverStuckJobs() {
-    try {
-        log("Checking for orphaned jobs...");
-        const limit = 50; // Procesar en lotes pequeños
-        let offset = 0;
-        let hasMore = true;
+    if (!isDatabaseConfigured()) return;
+    if (!activeWorkers.has("process-modpack-files")) return;
 
+    const lockKey = "worker:recovery:lock";
+    try {
+        const acquired = await getRedisConnection().set(lockKey, workerId, "PX", 60_000, "NX");
+        if (!acquired) {
+            log("[RECOVERY] Another worker holds recovery lock, skipping.");
+            return;
+        }
+
+        log("Checking for orphaned process-modpack-files jobs...");
+        const limit = 50;
+        let offset = 0;
         const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000);
 
-        while (hasMore) {
-            // Buscamos PENDING o PROCESSING obsoletos
+        while (true) {
+            // IMPORTANTE: excluir 'curseforge-import' porque requiere manifest/zipR2Key
+            // y pertenece a otra cola.
             const stuckJobs = await db.select()
                 .from(modpackVersionProcessingJobsTable)
                 .where(
-                    or(
-                        eq(modpackVersionProcessingJobsTable.status, ProcessingJobStatus.PENDING),
-                        and(
-                            eq(modpackVersionProcessingJobsTable.status, ProcessingJobStatus.PROCESSING),
-                            lt(modpackVersionProcessingJobsTable.updatedAt, fiveMinAgo)
-                        )
-                    )
+                    and(
+                        ne(modpackVersionProcessingJobsTable.fileType, "curseforge-import"),
+                        or(
+                            eq(modpackVersionProcessingJobsTable.status, ProcessingJobStatus.PENDING),
+                            and(
+                                eq(modpackVersionProcessingJobsTable.status, ProcessingJobStatus.PROCESSING),
+                                lt(modpackVersionProcessingJobsTable.updatedAt, fiveMinAgo),
+                            ),
+                        ),
+                    ),
                 )
                 .limit(limit)
                 .offset(offset);
 
-            if (stuckJobs.length === 0) {
-                hasMore = false;
-                break;
-            }
+            if (stuckJobs.length === 0) break;
 
             log(`Processing batch of ${stuckJobs.length} stuck/stale jobs (offset ${offset})...`);
 
             for (const record of stuckJobs) {
-                // Resetear estado en DB si estaba estancado en PROCESSING
                 if (record.status === ProcessingJobStatus.PROCESSING) {
                     await db.update(modpackVersionProcessingJobsTable)
                         .set({ status: ProcessingJobStatus.PENDING, updatedAt: new Date() })
@@ -251,11 +490,10 @@ async function recoverStuckJobs() {
                     { versionId: record.versionId, fileType: record.fileType },
                     {
                         jobId: record.jobId,
-                        override: true,
                         delay: 0,
                         removeOnComplete: { age: 3600, count: 100 },
-                        removeOnFail: { age: 24 * 3600, count: 100 }
-                    }
+                        removeOnFail: { age: 24 * 3600, count: 100 },
+                    },
                 );
                 log(`  Re-enqueued job ${record.jobId} (${record.fileType})`);
             }
@@ -269,215 +507,69 @@ async function recoverStuckJobs() {
     }
 }
 
-// --- Worker ---
-const worker = new Worker(
-    "process-modpack-files",
-    async (job) => {
-        const handler = getJobHandler(job.name);
-
-        if (!handler) {
-            log(`No handler registered for job type: ${job.name}`);
-            return;
-        }
-
-        // Mutex global: 1 solo job pesado a la vez en perfiles bajos.
-        const release = await heavyMutex.acquire();
-        try {
-            log(`Processing job ${job.id} of type ${job.name}`);
-            await handler(job);
-        } finally {
-            release();
-        }
-    },
-    {
-        connection: redisConnection,
-        concurrency: 1, // Mantiene bajo el consumo de CPU/RAM
-        maxStalledCount: 1, // Configurado para delegar stalled jobs
-        lockDuration: Math.max(30000, getWorkerProfile().lockDurationMs),
-    },
-);
-
-worker.on("ready", async () => {
-    log("Worker is ready and listening for jobs...");
-    workerStatus = "ready";
-    startedAt = Date.now();
-
-    startServer();
-    await applyLowMemoryBackoff();
-    if (getWorkerProfile().name !== workerProfile.name) {
-        log(`[AUTOTUNE] Active profile after backoff: ${formatProfileLine(getWorkerProfile())}`);
-    }
-    await recoverStuckJobs();
-
-    // Limpieza de R2 + temporales huérfanos locales al iniciar
+async function runMaintenanceCleanup() {
     try {
-        const [cleanedR2, cleanedLocal] = await Promise.all([
-            cleanupOldTempZips(24 * 60 * 60 * 1000),
-            cleanupOrphanTempFiles(),
-        ]);
-        if (cleanedR2 > 0) log(`Cleaned up ${cleanedR2} old temp ZIP(s) from R2.`);
+        const cleanedLocal = await cleanupOrphanTempFiles();
         if (cleanedLocal > 0) log(`Cleaned up ${cleanedLocal} orphan temp file(s) from disk.`);
+        if (getRuntimeConfig().r2 || Deno.env.get("R2_ACCOUNT_ID")) {
+            const cleanedR2 = await cleanupOldTempZips(24 * 60 * 60 * 1000);
+            if (cleanedR2 > 0) log(`Cleaned up ${cleanedR2} old temp ZIP(s) from R2.`);
+        }
     } catch (err) {
-        log(`[CLEANUP_WARN] Failed to clean old temp ZIPs: ${err}`);
+        log(`[CLEANUP_WARN] Maintenance cleanup error: ${err}`);
+    }
+}
+
+async function applyRuntimeCredentialsAndConnections(
+    creds: {
+        redisUrl?: string;
+        databaseUrl?: string;
+        r2?: unknown;
+    },
+    targetQueues: WorkerQueueName[],
+): Promise<void> {
+    if (creds.databaseUrl) {
+        await configureDatabase(creds.databaseUrl);
+    }
+    resetR2Client();
+
+    let redisChanged = false;
+    if (creds.redisUrl) {
+        redisChanged = await configureRedis(creds.redisUrl);
+        if (redisChanged) {
+            redisErrorBound = false;
+            await resetQueues();
+            await closeAllBullWorkers();
+        }
+        bindRedisErrorHandler();
     }
 
-    // Tarea cron en memoria para limpiar recursos cada 6 horas
-    setInterval(async () => {
-        try {
-            const cleaned = await cleanupOldTempZips(24 * 60 * 60 * 1000);
-            if (cleaned > 0) log(`[CRON] Cleaned up ${cleaned} old temp ZIP(s) from R2.`);
-        } catch (err) {
-            log(`[CRON_ERROR] Failed to clean old temp ZIPs: ${err}`);
-        }
-    }, 6 * 60 * 60 * 1000);
-});
+    await syncQueues(targetQueues);
+}
 
-worker.on("active", (job) => {
-    log(`Job ${job.id} of type ${job.name} is now active.`);
-    workerStatus = "active";
-    activeJobId = job.id ?? null;
-});
+async function handleDirective(directive: HeartbeatDirective, needsCredentialsRefresh: boolean): Promise<void> {
+    log(`[CONTROL] Directive received: queues=[${directive.desiredQueues.join(", ")}] state=${directive.desiredState} profile=${directive.profileOverride} refreshCreds=${needsCredentialsRefresh}`);
 
-worker.on("completed", (job) => {
-    log(`Job ${job.id} of type ${job.name} has completed.`);
-    completedCount++;
-    activeJobId = null;
-    void clearLowMemoryCounter();
-});
+    const updatedProfile = applyProfileOverride({
+        profileOverride: directive.profileOverride,
+        maxHeavyJobs: directive.maxHeavyJobs,
+        downloadConcurrency: directive.downloadConcurrency,
+        uploadConcurrency: directive.uploadConcurrency,
+    });
+    heavyMutex.setMax(updatedProfile.maxHeavyJobsParallel);
+    log(`[AUTOTUNE] ${formatProfileLine(updatedProfile)}`);
 
-worker.on("failed", (job, err) => {
-    log(`Job ${job?.id ?? "unknown"} has failed:`, err.message);
-    failedCount++;
-    activeJobId = null;
-    if (err.message.includes("LOW_MEMORY") || err.message.includes("LOW_DISK")) {
-        void recordLowMemoryAbort();
+    if (needsCredentialsRefresh && controlClient) {
+        const creds = await controlClient.fetchCredentials();
+        await applyRuntimeCredentialsAndConnections(creds, directive.desiredQueues);
+    } else {
+        await syncQueues(directive.desiredQueues);
     }
-});
 
-worker.on("paused", () => {
-    workerStatus = "paused";
-});
+    await applyDesiredState(directive.desiredState);
+}
 
-worker.on("closed", () => {
-    workerStatus = "closed";
-});
-
-worker.on("drained", () => {
-    workerStatus = "ready";
-});
-
-worker.on("error", (err) => {
-    log("[WORKER_ERROR]", err);
-    workerStatus = "error";
-});
-
-// --- Backup Worker ---
-const backupWorker = new Worker(
-    "backup-operations",
-    async (job) => {
-        const handler = getJobHandler(job.name);
-
-        if (!handler) {
-            log(`No handler registered for job type: ${job.name}`);
-            return;
-        }
-
-        // Los backups (export carga tablas enteras en RAM) también cuentan
-        // como job pesado para el mutex global.
-        const release = await heavyMutex.acquire();
-        try {
-            log(`Processing backup job ${job.id} of type ${job.name}`);
-            await handler(job);
-        } finally {
-            release();
-        }
-    },
-    {
-        connection: redisConnection,
-        concurrency: 1,
-        maxStalledCount: 1,
-        lockDuration: 300000, // 5 minutes for large backups
-    },
-);
-
-backupWorker.on("ready", () => {
-    log("Backup worker is ready and listening for jobs...");
-});
-
-backupWorker.on("active", (job) => {
-    log(`Backup job ${job.id} of type ${job.name} is now active.`);
-});
-
-backupWorker.on("completed", (job) => {
-    log(`Backup job ${job.id} of type ${job.name} has completed.`);
-});
-
-backupWorker.on("failed", (job, err) => {
-    log(`Backup job ${job?.id ?? "unknown"} has failed:`, err.message);
-});
-
-backupWorker.on("error", (err) => {
-    log("[BACKUP_WORKER_ERROR]", err);
-});
-
-// --- CurseForge Import Worker ---
-const curseforgeWorker = new Worker(
-    "curseforge-import",
-    async (job) => {
-        const handler = getJobHandler(job.name);
-
-        if (!handler) {
-            log(`No handler registered for job type: ${job.name}`);
-            return;
-        }
-
-        // Mutex global: comparte el límite con los otros workers pesados.
-        // No se loguea job.data entero: el manifest (500 mods) es puro churn.
-        const release = await heavyMutex.acquire();
-        try {
-            const mods = (job.data as { manifest?: { files?: unknown[] } }).manifest?.files?.length ?? "?";
-            log(`Processing CurseForge import job ${job.id} (${mods} mods)`);
-            await handler(job);
-        } finally {
-            release();
-        }
-    },
-    {
-        connection: redisConnection,
-        concurrency: 1,
-        maxStalledCount: 1,
-        lockDuration: getWorkerProfile().lockDurationMs,
-    },
-);
-
-curseforgeWorker.on("ready", () => {
-    log("CurseForge import worker is ready...");
-});
-
-curseforgeWorker.on("active", (job) => {
-    log(`CurseForge job ${job.id} is now active.`);
-});
-
-curseforgeWorker.on("completed", (job) => {
-    log(`CurseForge job ${job.id} has completed.`);
-    void clearLowMemoryCounter();
-});
-
-curseforgeWorker.on("failed", (job, err) => {
-    log(`CurseForge job ${job?.id ?? "unknown"} has failed:`, err.message);
-    if (err.message.includes("LOW_MEMORY") || err.message.includes("LOW_DISK")) {
-        void recordLowMemoryAbort();
-    }
-});
-
-curseforgeWorker.on("error", (err) => {
-    log("[CURSEFORGE_WORKER_ERROR]", err);
-});
-
-// --- Graceful Shutdown ---
-let isShuttingDown = false;
-
-async function gracefulShutdown(signal: string) {
+export async function gracefulShutdown(signal: string): Promise<void> {
     if (isShuttingDown) return;
     isShuttingDown = true;
 
@@ -485,21 +577,24 @@ async function gracefulShutdown(signal: string) {
     workerStatus = "shutting_down";
 
     try {
-        // 1. Detener el servidor HTTP para dejar de recibir peticiones de status/health
+        if (cleanupTimer !== null) {
+            clearInterval(cleanupTimer);
+            cleanupTimer = null;
+        }
+        if (controlClient) {
+            controlClient.stop();
+        }
         if (server) {
             log("[SHUTDOWN] Stopping HTTP Server...");
             await server.shutdown();
         }
-
-        // 2. Esperar a que el Worker termine su trabajo activo actual (si lo hay)
         log("[SHUTDOWN] Closing BullMQ Workers (waiting for active jobs to finish)...");
-        await worker.close();
-        await backupWorker.close();
-        await curseforgeWorker.close();
-
-        // 3. Cerrar la conexión de Redis limpiamente
-        log("[SHUTDOWN] Quitting Redis connection...");
-        redisConnection.quit();
+        await closeAllBullWorkers();
+        await resetQueues();
+        log("[SHUTDOWN] Closing Redis & DB connections...");
+        await resetRedisConnection();
+        await closeDatabase();
+        clearRuntimeSecrets();
 
         log("[SHUTDOWN] Cleanup complete. Exiting process.");
         Deno.exit(0);
@@ -509,6 +604,82 @@ async function gracefulShutdown(signal: string) {
     }
 }
 
-// Interceptar señales de término enviadas por Render
-Deno.addSignalListener("SIGINT", () => gracefulShutdown("SIGINT"));
-Deno.addSignalListener("SIGTERM", () => gracefulShutdown("SIGTERM"));
+export async function startWorkerRuntime(options?: { configPath?: string }): Promise<void> {
+    log("Initializing worker...");
+    startedAt = Date.now();
+    const initialProfile = getWorkerProfile();
+    log(`[AUTOTUNE] ${formatProfileLine(initialProfile)}`);
+
+    const cpConfig = await loadControlPlaneConfig(options?.configPath);
+
+    if (cpConfig) {
+        log(`[CONTROL] Enrollment mode active → ${cpConfig.controlUrl}`);
+        controlClient = new WorkerControlClient(cpConfig);
+        workerId = controlClient.getWorkerId();
+
+        const creds = await controlClient.fetchCredentials();
+        log(`[CONTROL] Runtime credentials loaded in memory (queues: ${creds.assignedQueues.length ? creds.assignedQueues.join(", ") : "none"})`);
+        await applyRuntimeCredentialsAndConnections(creds, creds.assignedQueues);
+
+        controlClient.startHeartbeatLoop({
+            collectTelemetry: () => {
+                const mem = Deno.memoryUsage();
+                let sysTotal = 0, sysFree = 0;
+                try {
+                    const sys = Deno.systemMemoryInfo();
+                    sysTotal = sys.total;
+                    sysFree = sys.free;
+                } catch {
+                    // ignore
+                }
+                const profile = getWorkerProfile();
+                return {
+                    status: workerStatus,
+                    activeQueues: [...activeWorkers.keys()],
+                    telemetry: {
+                        rss: mem.rss,
+                        heapTotal: mem.heapTotal,
+                        heapUsed: mem.heapUsed,
+                        sysTotal,
+                        sysFree,
+                        diskFree: getDiskFreeBytes(getWorkerTempDir()),
+                        activeJobId,
+                        activeQueue: activeQueueName,
+                        profileName: profile.name,
+                        heavyActive: heavyMutex.getActive(),
+                        heavyMax: heavyMutex.getMax(),
+                        completedSession: completedCount,
+                        failedSession: failedCount,
+                        uptimeMs: Date.now() - startedAt,
+                    },
+                };
+            },
+            onDirective: handleDirective,
+            onRevoked: async (reason) => {
+                log(`[CONTROL] ${reason}. Draining and exiting...`);
+                await gracefulShutdown("REVOKED");
+            },
+        });
+    } else {
+        // Modo legacy (Render / env vars directas)
+        workerId = Deno.env.get("WORKER_ID") || (() => {
+            try { return Deno.hostname(); } catch { return "local"; }
+        })();
+        const envQueues = parseEnvQueues();
+        log(`[LEGACY] Env mode active. Queues: ${envQueues.join(", ")}`);
+        bindRedisErrorHandler();
+        await syncQueues(envQueues);
+    }
+
+    startServer();
+    if (getRuntimeConfig().redisUrl || Deno.env.get("REDIS_URL")) {
+        await applyLowMemoryBackoff();
+        await recoverStuckJobs();
+    }
+    await runMaintenanceCleanup();
+
+    cleanupTimer = setInterval(() => void runMaintenanceCleanup(), 6 * 60 * 60 * 1000);
+
+    Deno.addSignalListener("SIGINT", () => void gracefulShutdown("SIGINT"));
+    Deno.addSignalListener("SIGTERM", () => void gracefulShutdown("SIGTERM"));
+}

@@ -119,6 +119,23 @@ export enum BackupJobStatus {
     FAILED = "failed",
 }
 
+export enum WorkerStatus {
+    ONLINE = "online",
+    IDLE = "idle",
+    BUSY = "busy",
+    PAUSED = "paused",
+    DRAINING = "draining",
+    OFFLINE = "offline",
+    REVOKED = "revoked",
+}
+
+export enum WorkerDesiredState {
+    ACTIVE = "active",
+    PAUSED = "paused",
+    DRAINING = "draining",
+    REVOKED = "revoked",
+}
+
 export function enumToPgEnum<T extends Record<string, string>>(
     myEnum: T,
 ): [T[keyof T], ...T[keyof T][]] {
@@ -137,6 +154,8 @@ export const adPlacementEnum = pgEnum('ad_placement', enumToPgEnum(AdPlacement))
 export const adStatusEnum = pgEnum('ad_status', enumToPgEnum(AdStatus));
 export const backupJobTypeEnum = pgEnum('backup_job_type', enumToPgEnum(BackupJobType));
 export const backupJobStatusEnum = pgEnum('backup_job_status', enumToPgEnum(BackupJobStatus));
+export const workerStatusEnum = pgEnum('worker_status', enumToPgEnum(WorkerStatus));
+export const workerDesiredStateEnum = pgEnum('worker_desired_state', enumToPgEnum(WorkerDesiredState));
 export const skinModelEnum = pgEnum('skin_model', enumToPgEnum(SkinModel));
 
 export const users = pgTable("users", {
@@ -801,4 +820,99 @@ export const systemSettingsTable = pgTable("system_settings", {
     key: varchar("key", { length: 128 }).primaryKey().notNull(),
     value: text("value"),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
-});
+});
+
+/* Worker Enrollment & Fleet Management */
+
+export interface WorkerCapabilities {
+    os?: string;
+    arch?: string;
+    distro?: string;
+    denoVersion?: string;
+    hostname?: string;
+    ramTotalBytes?: number;
+    containerLimitBytes?: number | null;
+    swapTotalBytes?: number;
+    swapFreeBytes?: number;
+    cpuCores?: number;
+    tmpDir?: string;
+    diskFreeBytes?: number | null;
+    autoProfile?: string;
+    workerVersion?: string;
+    installMode?: string;
+}
+
+export interface WorkerTelemetry {
+    rss?: number;
+    heapTotal?: number;
+    heapUsed?: number;
+    sysTotal?: number;
+    sysFree?: number;
+    diskFree?: number | null;
+    activeJobId?: string | null;
+    activeQueue?: string | null;
+    profileName?: string;
+    heavyActive?: number;
+    heavyMax?: number;
+    completedSession?: number;
+    failedSession?: number;
+    uptimeMs?: number;
+}
+
+export const workersTable = pgTable("workers", {
+    id: uuid("id").primaryKey().notNull().defaultRandom(),
+    name: varchar("name", { length: 64 }).notNull(),
+    hostname: varchar("hostname", { length: 128 }),
+    tokenPrefix: varchar("token_prefix", { length: 16 }).notNull().unique(),
+    tokenHash: text("token_hash").notNull().unique(),
+    status: workerStatusEnum("status").notNull().default(WorkerStatus.OFFLINE),
+    desiredState: workerDesiredStateEnum("desired_state").notNull().default(WorkerDesiredState.ACTIVE),
+    assignedQueues: jsonb("assigned_queues").notNull().$type<string[]>().default(sql`'[]'::jsonb`),
+    activeQueues: jsonb("active_queues").notNull().$type<string[]>().default(sql`'[]'::jsonb`),
+    profileOverride: varchar("profile_override", { length: 16 }).notNull().default("auto"),
+    maxHeavyJobs: integer("max_heavy_jobs"),
+    downloadConcurrency: integer("download_concurrency"),
+    uploadConcurrency: integer("upload_concurrency"),
+    configVersion: integer("config_version").notNull().default(1),
+    credentialsVersion: integer("credentials_version").notNull().default(1),
+    lastCredentialsFetchedAt: timestamp("last_credentials_fetched_at", { withTimezone: true }),
+    lastHeartbeatAt: timestamp("last_heartbeat_at", { withTimezone: true }),
+    ipAddress: varchar("ip_address", { length: 64 }),
+    capabilities: jsonb("capabilities").$type<WorkerCapabilities>(),
+    telemetry: jsonb("telemetry").$type<WorkerTelemetry>(),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => ({
+    idxWorkersStatus: index("idx_workers_status").on(table.status),
+    idxWorkersHeartbeat: index("idx_workers_last_heartbeat").on(table.lastHeartbeatAt),
+}));
+
+export const workerEnrollmentTokensTable = pgTable("worker_enrollment_tokens", {
+    id: uuid("id").primaryKey().notNull().defaultRandom(),
+    label: varchar("label", { length: 64 }).notNull(),
+    prefix: varchar("prefix", { length: 16 }).notNull().unique(),
+    tokenHash: text("token_hash").notNull().unique(),
+    presetQueues: jsonb("preset_queues").notNull().$type<string[]>().default(sql`'[]'::jsonb`),
+    presetProfile: varchar("preset_profile", { length: 16 }).notNull().default("auto"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    maxUses: integer("max_uses").notNull().default(1),
+    useCount: integer("use_count").notNull().default(0),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+    lastUsedByWorkerId: uuid("last_used_by_worker_id").references(() => workersTable.id, { onDelete: "set null" }),
+    createdBy: uuid("created_by").notNull().references(() => users.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const workerEventsTable = pgTable("worker_events", {
+    id: uuid("id").primaryKey().notNull().defaultRandom(),
+    workerId: uuid("worker_id").notNull().references(() => workersTable.id, { onDelete: "cascade" }),
+    type: varchar("type", { length: 48 }).notNull(),
+    message: text("message").notNull(),
+    metadata: jsonb("metadata").$type<Record<string, unknown>>(),
+    actorUserId: uuid("actor_user_id").references(() => users.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => ({
+    idxWorkerEventsWorkerCreated: index("idx_worker_events_worker_created").on(table.workerId, table.createdAt),
+}));

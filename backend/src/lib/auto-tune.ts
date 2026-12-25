@@ -36,12 +36,31 @@ export interface WorkerProfile {
     forceStreamingUpload: boolean;
     /** Archivos <= este tamaño pueden subirse bufferizados (solo si !forceStreamingUpload) */
     bufferedUploadMaxBytes: number;
+    /** Archivos por micro-lote antes de subir a R2 y borrar temporales */
+    microBatchSize: number;
     /** Umbral de RAM libre para entrar en modo degradado */
     degradedFreeBytes: number;
     /** Umbral de RAM libre para abortar limpio antes del OOM */
     abortFreeBytes: number;
     /** Si el perfil vino de override manual */
     manual: boolean;
+}
+
+export interface HostCapabilities {
+    os: string;
+    arch: string;
+    distro: string;
+    denoVersion: string;
+    hostname: string;
+    ramTotalBytes: number;
+    containerLimitBytes: number | null;
+    swapTotalBytes: number;
+    swapFreeBytes: number;
+    cpuCores: number;
+    tmpDir: string;
+    diskFreeBytes: number | null;
+    autoProfile: WorkerProfileName;
+    workerVersion: string;
 }
 
 export interface MemorySnapshot {
@@ -148,6 +167,8 @@ function buildProfile(name: WorkerProfileName, totalBytes: number, manual: boole
                     maxHeavyJobsParallel: 1,
                     lockDurationMs: 120_000,
                     forceStreamingUpload: true,
+                    bufferedUploadMaxBytes: 2 * MB,
+                    microBatchSize: 5,
                     degradedFreeBytes: 80 * MB,
                     abortFreeBytes: 40 * MB,
                 };
@@ -160,6 +181,8 @@ function buildProfile(name: WorkerProfileName, totalBytes: number, manual: boole
                     maxHeavyJobsParallel: 1,
                     lockDurationMs: 90_000,
                     forceStreamingUpload: true,
+                    bufferedUploadMaxBytes: 4 * MB,
+                    microBatchSize: 10,
                     degradedFreeBytes: 120 * MB,
                     abortFreeBytes: 60 * MB,
                 };
@@ -172,6 +195,8 @@ function buildProfile(name: WorkerProfileName, totalBytes: number, manual: boole
                     maxHeavyJobsParallel: 2,
                     lockDurationMs: 60_000,
                     forceStreamingUpload: false,
+                    bufferedUploadMaxBytes: 8 * MB,
+                    microBatchSize: 25,
                     degradedFreeBytes: 200 * MB,
                     abortFreeBytes: 100 * MB,
                 };
@@ -189,7 +214,8 @@ function buildProfile(name: WorkerProfileName, totalBytes: number, manual: boole
         maxHeavyJobsParallel: envInt("CF_MAX_HEAVY_JOBS") ?? base.maxHeavyJobsParallel,
         lockDurationMs: base.lockDurationMs,
         forceStreamingUpload: base.forceStreamingUpload,
-        bufferedUploadMaxBytes: 8 * MB,
+        bufferedUploadMaxBytes: base.bufferedUploadMaxBytes,
+        microBatchSize: envInt("WORKER_MICRO_BATCH") ?? base.microBatchSize,
         degradedFreeBytes: base.degradedFreeBytes,
         abortFreeBytes: base.abortFreeBytes,
         manual,
@@ -233,6 +259,104 @@ export function resetAutoTune(): void {
 /** Fija el perfil activo (p.ej. tras backoff por LOW_MEMORY previos). */
 export function forceWorkerProfile(p: WorkerProfile): void {
     cached = p;
+}
+
+/** Aplica un override remoto recibido del control plane (profileOverride="auto" recalcula). */
+export function applyProfileOverride(options: {
+    profileOverride?: "auto" | WorkerProfileName | null;
+    maxHeavyJobs?: number | null;
+    downloadConcurrency?: number | null;
+    uploadConcurrency?: number | null;
+}): WorkerProfile {
+    const total = detectContainerMemoryBytes() ?? systemTotalBytes();
+    const override = options.profileOverride && options.profileOverride !== "auto"
+        ? options.profileOverride
+        : null;
+    const name = override ?? profileForTotal(total);
+    const next = buildProfile(name, total, override !== null);
+    if (options.maxHeavyJobs && options.maxHeavyJobs > 0) {
+        next.maxHeavyJobsParallel = options.maxHeavyJobs;
+    }
+    if (options.downloadConcurrency && options.downloadConcurrency > 0) {
+        next.downloadConcurrency = options.downloadConcurrency;
+    }
+    if (options.uploadConcurrency && options.uploadConcurrency > 0) {
+        next.uploadConcurrency = options.uploadConcurrency;
+    }
+    cached = next;
+    return next;
+}
+
+/** Directorio temporal preferido para archivos grandes del worker. */
+export function getWorkerTempDir(): string {
+    try {
+        const envDir = Deno.env.get("TMPDIR");
+        if (envDir) return envDir;
+    } catch {
+        // ignore
+    }
+    try {
+        const st = Deno.statSync("/var/lib/modpack-worker/tmp");
+        if (st.isDirectory) return "/var/lib/modpack-worker/tmp";
+    } catch {
+        // not present
+    }
+    try {
+        const winTmp = Deno.env.get("TEMP") || Deno.env.get("TMP");
+        if (winTmp) return winTmp;
+    } catch {
+        // ignore
+    }
+    return "/tmp";
+}
+
+function readSwapInfo(): { swapTotalBytes: number; swapFreeBytes: number } {
+    const meminfo = readTextFileSafe("/proc/meminfo");
+    if (!meminfo) return { swapTotalBytes: 0, swapFreeBytes: 0 };
+    const parseKb = (label: string): number => {
+        const m = meminfo.match(new RegExp(`^${label}:\\s+(\\d+)\\s+kB`, "m"));
+        return m ? parseInt(m[1], 10) * 1024 : 0;
+    };
+    return {
+        swapTotalBytes: parseKb("SwapTotal"),
+        swapFreeBytes: parseKb("SwapFree"),
+    };
+}
+
+function readDistroName(): string {
+    const osRelease = readTextFileSafe("/etc/os-release");
+    if (!osRelease) return Deno.build.os;
+    const pretty = osRelease.match(/^PRETTY_NAME="?(.*?)"?$/m);
+    return pretty?.[1]?.trim() || Deno.build.os;
+}
+
+export function detectHostCapabilities(workerVersion = "1.0.0", tmpDirOverride?: string): HostCapabilities {
+    const containerLimitBytes = detectContainerMemoryBytes();
+    const ramTotalBytes = containerLimitBytes ?? systemTotalBytes();
+    const { swapTotalBytes, swapFreeBytes } = readSwapInfo();
+    const tmpDir = tmpDirOverride || getWorkerTempDir();
+    let hostname = "unknown";
+    try {
+        hostname = Deno.hostname();
+    } catch {
+        // sin --allow-sys
+    }
+    return {
+        os: Deno.build.os,
+        arch: Deno.build.arch,
+        distro: readDistroName(),
+        denoVersion: Deno.version.deno,
+        hostname,
+        ramTotalBytes,
+        containerLimitBytes,
+        swapTotalBytes,
+        swapFreeBytes,
+        cpuCores: cpuCount(),
+        tmpDir,
+        diskFreeBytes: getDiskFreeBytes(tmpDir),
+        autoProfile: profileForTotal(ramTotalBytes),
+        workerVersion,
+    };
 }
 
 /** Snapshot de memoria actual. Nunca lanza. */
@@ -308,8 +432,8 @@ export function getDiskFreeBytes(dir: string): number | null {
 
 /** Limpia archivos temporales huérfanos de jobs muertos (prefijos conocidos). */
 export async function cleanupOrphanTempFiles(tmpDir?: string): Promise<number> {
-    const dir = tmpDir ?? (Deno.env.get("TMPDIR") || "/tmp");
-    const prefixes = ["mod_", "ovr_", "entry_", "cf-import_", "modpack_"];
+    const dir = tmpDir ?? getWorkerTempDir();
+    const prefixes = ["mod_", "ovr_", "entry_", "cf-import_", "modpack_", "backup_"];
     // Solo borra archivos antiguos (>30min) para no pisar jobs activos.
     const cutoff = Date.now() - 30 * 60 * 1000;
     let removed = 0;
@@ -337,5 +461,5 @@ export function formatProfileLine(p: WorkerProfile): string {
     const totalMB = Math.round(p.containerTotalBytes / MB);
     return `detected=${totalMB}MB profile=${p.name}${p.manual ? " (manual)" : ""} ` +
         `dl=${p.downloadConcurrency} up=${p.uploadConcurrency} api=${p.apiConcurrency} ` +
-        `chunk=${p.insertChunkSize} heavyJobs=${p.maxHeavyJobsParallel} heap=${p.heapMB}MB`;
+        `chunk=${p.insertChunkSize} microBatch=${p.microBatchSize} heavyJobs=${p.maxHeavyJobsParallel} heap=${p.heapMB}MB stream=${p.forceStreamingUpload}`;
 }

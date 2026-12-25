@@ -176,6 +176,13 @@
       "when": 1791239050294,
       "tag": "0024_creator-audit-logs",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1791325450294,
+      "tag": "0025_worker-enrollment",
+      "breakpoints": true
     }
   ]
 }
